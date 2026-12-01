@@ -1,0 +1,27 @@
+/*
+ * Copyright (c) 2026, Ibrahim KAIKAA <ibrahimkaikaa@gmail.com>
+ * SPDX-License-Identifier: GPL-3.0
+ */
+
+#ifndef CORE_INTERNAL_H
+#define CORE_INTERNAL_H
+
+#include <CORE/rsmgr.h>
+#include <CORE/tasks.h>
+#include <VM/vm.h>
+
+core_status_t core_task_mount(core_t *core);
+core_status_t core_task_rewrite(
+    vm_task_t *task, const char *path, char **out_path, uint32_t *out_rights, bool *out_shared);
+core_status_t core_rsrc_share_info(
+    vm_task_t *task, core_rsrc_handle_t id, char **out_path, uint32_t *rights, uint32_t *kind);
+core_status_t core_rsrc_share(vm_task_t *task, core_rsrc_handle_t id, vm_task_t *holder);
+void core_rsrc_task_exit(vm_task_t *task);
+void core_task_complete(vm_task_t *task);
+void core_task_cleanup(core_t *core);
+bool vm_verify(vm_task_t *task);
+
+void core_rsrc_deinit(core_t *core);
+void core_rsrc_notify_all(core_t *core);
+
+#endif

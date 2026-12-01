@@ -1,0 +1,102 @@
+.package "echo"
+.author "ORBIT"
+.version 1, 0
+.globals 0
+.entry main
+
+.equ READ_RIGHT, 1
+.equ WRITE_RIGHT, 2
+.equ READ_OP, 1
+.equ WRITE_OP, 2
+
+.const serial_path "/device/serial"
+.const args_path "/task/self/args"
+.const arg_prefix "/task/self/args/"
+.const space "\0\0\0\0\0\0\0\0 "
+.const newline "\0\0\0\0\0\0\0\0\n"
+
+.func main, args=0, regs=32, returns=0
+    mov serial_path, r0
+    mov sizeof serial_path, r1
+    mov WRITE_RIGHT, r2
+    opens r0, r2, r3, r4
+    jne r4, 0, .exit
+    addr r7, r5
+    mov 4, r6
+
+    mov args_path, r0
+    mov sizeof args_path, r1
+    alloci 24, r8
+    mov 24, r9
+    describes r0, r8, r4
+    jne r4, 0, .newline
+    mov 16, r19
+    orat r8, r19, r10
+
+    alloci 12, r11
+    mov 12, r12
+    mov 8, r19
+    mov 256, r20
+    owat r11, r19, r20
+    alloci 264, r13
+    alloci 24, r25
+    mov arg_prefix, r19
+    mov sizeof arg_prefix, r20
+    copy r25, r19, r20
+    mov 1, r18
+
+.loop:
+    jge.u32 r18, r10, .newline
+    mov 10, r19
+    div.u32 r18, r19, r20
+    mod.u32 r18, r19, r21
+    mov 48, r19
+    add r20, r19, r22
+    add r21, r19, r23
+    mov 16, r19
+    je r20, 0, .one_digit
+    owatb r25, r19, r22
+    mov 17, r19
+    owatb r25, r19, r23
+    mov 18, r26
+    jit r19, .path_ready
+.one_digit:
+    owatb r25, r19, r23
+    mov 17, r26
+
+.path_ready:
+    mov READ_RIGHT, r2
+    opens r25, r2, r27, r4
+    jne r4, 0, .next_arg
+    mov 8, r19
+    add r13, r19, r14
+    mov 256, r15
+    mov READ_OP, r2
+    controls r27, r2, r11, r14, r4
+    jne r4, 0, .close_arg
+    je r18, 1, .write_arg
+    mov space, r0
+    mov sizeof space, r1
+    mov WRITE_OP, r2
+    controls r3, r2, r0, r5, r4
+.write_arg:
+    mov r13, r16
+    mov 8, r19
+    add r15, r19, r17
+    mov WRITE_OP, r2
+    controls r3, r2, r16, r5, r4
+.close_arg:
+    closes r27, r4
+.next_arg:
+    inc r18
+    jit r18, .loop
+
+.newline:
+    mov newline, r0
+    mov sizeof newline, r1
+    mov WRITE_OP, r2
+    controls r3, r2, r0, r5, r4
+.exit:
+    closes r3, r4
+    exit
+.end

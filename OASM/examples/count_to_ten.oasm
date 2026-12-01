@@ -1,0 +1,16 @@
+.package "count_to_ten"
+.author "ORBIT"
+.version 1, 0
+.globals 1
+.entry main
+
+.equ LIMIT, 10
+
+.func main, args=0, regs=1, returns=0
+    mov 0, r0
+.loop:
+    inc r0
+    jlt.i32 r0, LIMIT, .loop
+    mov r0, g0          ; g0 = 10
+    exit
+.end

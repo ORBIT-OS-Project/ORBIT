@@ -1,0 +1,15 @@
+.package "large_constant"
+.author "ORBIT"
+.version 1, 0
+.globals 1
+.entry main
+
+.const signature 0x123456789ABCDEF00123456789ABCDEF
+
+.func main, args=0, regs=4, returns=0
+    mov signature, r0
+    mov 0, r2
+    oratb r0, r2, r3
+    mov r3, g0
+    exit
+.end

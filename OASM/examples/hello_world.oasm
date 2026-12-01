@@ -1,0 +1,29 @@
+.package "hello_world"
+.author "ORBIT"
+.version 1, 0
+.globals 0
+.entry main
+
+.equ WRITE_RIGHT, 2
+.equ WRITE_OP, 2
+
+.const serial_path "/device/serial"
+.const greeting "\0\0\0\0\0\0\0\0Hello, world!\n"
+
+.func main, args=0, regs=8, returns=0
+    mov serial_path, r0
+    mov sizeof serial_path, r1
+    mov WRITE_RIGHT, r2
+    opens r0, r2, r3, r4
+    jne r4, 0, .done
+
+    mov greeting, r0
+    mov sizeof greeting, r1
+    mov WRITE_OP, r2
+    addr r5, r6                ; write count goes directly into local r5
+    mov 4, r7
+    controls r3, r2, r0, r6, r4
+    closes r3, r4
+.done:
+    exit
+.end

@@ -1,0 +1,18 @@
+.package "add_two"
+.author "ORBIT"
+.version 1, 0
+.globals 1
+.entry main
+
+.func main, args=0, regs=2, returns=0
+    mov 40, r1
+    call add_two, r1
+    mov r1, g0
+    exit
+.end
+
+.func add_two, args=1, regs=2, returns=1
+    mov 2, r1
+    add r0, r1, r0
+    ret
+.end
