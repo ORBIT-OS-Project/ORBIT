@@ -1,5 +1,5 @@
 SYSTEM_DIR ?= ../SYSTEM
-LIBS_DIR ?= ../LIBS
+OASM_DIR ?= ../OASM
 CFLAGS := -std=c11 -g -fno-common -Wall -Wno-switch -iquote include -I$(SYSTEM_DIR)/include
 BUILD_DIR ?= build
 
@@ -12,15 +12,10 @@ SYSTEM_HEADERS := $(wildcard $(SYSTEM_DIR)/include/*/*.h) $(wildcard $(SYSTEM_DI
 SYSTEM_OBJ := $(patsubst $(SYSTEM_DIR)/src/%.c,$(BUILD_DIR)/obj-system/%.o,$(SYSTEM_SRC))
 SYSTEM_LIB := $(BUILD_DIR)/lib/libsystem.a
 
-TEST_SRC := $(wildcard test/*.c)
-TEST_BINS := $(patsubst test/%.c,$(BUILD_DIR)/test_bin/%,$(TEST_SRC))
-TEST_LIST := $(BUILD_DIR)/test_list.h
-TEST_HEADERS := $(wildcard test/*.h) test/pragma_once.inc $(TEST_LIST) $(LIBS_DIR)/libtest.h
-
-STAGE2_DIR := $(BUILD_DIR)/stage2
-STAGE2_OBJS := $(patsubst src/%.c,$(STAGE2_DIR)/obj/%.o,$(SRC_FILES))
-STAGE2_BIN := $(STAGE2_DIR)/bin/occ
-STAGE2_TEST_BINS := $(patsubst test/%.c,$(STAGE2_DIR)/test_bin/%,$(TEST_SRC))
+CODEGEN_TEST_DIR := $(BUILD_DIR)/codegen
+VM_RUNNER := $(CODEGEN_TEST_DIR)/runner
+OASM_BUILD_DIR := $(abspath $(CODEGEN_TEST_DIR)/oasm)
+OASM_BIN := $(OASM_BUILD_DIR)/bin/oasm
 
 all: $(OCC_BIN)
 
@@ -41,52 +36,25 @@ $(SYSTEM_LIB): $(SYSTEM_OBJ)
 	rm -f $@
 	$(AR) rcs $@ $^
 
-$(TEST_LIST): test/tests.c
+$(VM_RUNNER): test/codegen/runner.c $(SYSTEM_DIR)/test/utils.h $(SYSTEM_LIB)
 	@mkdir -p $(dir $@)
-	@{ \
-		echo 'static const char *test_names[] = {'; \
-		sed -n 's/^TEST("\([^"]*\)").*/    "\1",/p' $<; \
-		echo '};'; \
-		echo '#define TEST_COUNT (sizeof(test_names) / sizeof(test_names[0]))'; \
-	} > $@
+	$(CC) $(CFLAGS) -iquote $(SYSTEM_DIR)/test $< $(SYSTEM_LIB) -o $@
 
-$(BUILD_DIR)/test_bin/%: test/%.c $(TEST_HEADERS) test/common $(OCC_BIN)
-	@mkdir -p $(dir $@)
-	$(OCC_BIN) -Iinclude -Itest -I$(LIBS_DIR) -c -o $@.o $<
-	$(CC) -pthread -I$(BUILD_DIR) -o $@ $@.o -xc test/common
-
-test: $(TEST_BINS)
-	@failed=0; \
-	for bin in $(TEST_BINS); do \
-		echo "Running $$bin"; \
-		$$bin || failed=1; \
-	done; \
-	test/driver.sh $(OCC_BIN) || failed=1; \
-	exit $$failed
-
-test-all: test test-stage2
-
-$(STAGE2_BIN): $(STAGE2_OBJS) $(SYSTEM_LIB)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
-
-$(STAGE2_DIR)/obj/%.o: src/%.c include/occ.h $(OCC_BIN)
-	@mkdir -p $(dir $@)
-	$(OCC_BIN) -Iinclude -c -o $@ $<
-
-$(STAGE2_DIR)/test_bin/%: test/%.c $(TEST_HEADERS) test/common $(STAGE2_BIN)
-	@mkdir -p $(dir $@)
-	$(STAGE2_BIN) -Iinclude -Itest -I$(LIBS_DIR) -c -o $@.o $<
-	$(CC) -pthread -I$(BUILD_DIR) -o $@ $@.o -xc test/common
-
-test-stage2: $(STAGE2_TEST_BINS)
-	@failed=0; \
-	for bin in $(STAGE2_TEST_BINS); do \
-		echo "Running $$bin"; \
-		$$bin || failed=1; \
-	done; \
-	test/driver.sh $(STAGE2_BIN) || failed=1; \
-	exit $$failed
+test: $(OCC_BIN) $(VM_RUNNER)
+	$(MAKE) -C $(OASM_DIR) BUILD_DIR=$(OASM_BUILD_DIR) all
+	$(OCC_BIN) -S -o $(CODEGEN_TEST_DIR)/control.oasm test/codegen/control.c
+	OASM="$(OASM_BIN)" $(OCC_BIN) -o $(CODEGEN_TEST_DIR)/control.exe $(CODEGEN_TEST_DIR)/control.oasm
+	$(VM_RUNNER) $(CODEGEN_TEST_DIR)/control.exe
+	OASM="$(OASM_BIN)" $(OCC_BIN) -o $(CODEGEN_TEST_DIR)/calls.exe test/codegen/calls.c
+	$(VM_RUNNER) $(CODEGEN_TEST_DIR)/calls.exe
+	OASM="$(OASM_BIN)" $(OCC_BIN) -o $(CODEGEN_TEST_DIR)/pointers.exe test/codegen/pointers.c
+	$(VM_RUNNER) $(CODEGEN_TEST_DIR)/pointers.exe
+	$(OCC_BIN) -hashmap-test
+	@set -e; \
+	printf '%s\n' 'int main(void) { return 1.5; }' | \
+	    $(OCC_BIN) -S -x c -o - - > $(CODEGEN_TEST_DIR)/unsupported.oasm 2> $(CODEGEN_TEST_DIR)/unsupported.err && exit 1; \
+	test ! -s $(CODEGEN_TEST_DIR)/unsupported.oasm; \
+	grep -q 'unsupported expression type' $(CODEGEN_TEST_DIR)/unsupported.err
 
 clean:
 	rm -rf $(BUILD_DIR) tmp*
@@ -94,4 +62,4 @@ clean:
 compile_flags:
 	@printf '%s\n' $(CFLAGS) > $@.txt
 
-.PHONY: all test clean test-all test-stage2 compile_flags
+.PHONY: all test clean compile_flags
