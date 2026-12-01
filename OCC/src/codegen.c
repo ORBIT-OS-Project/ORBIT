@@ -12,9 +12,10 @@ typedef struct
     int first_temp;
     int regs;
     unsigned next_label;
-    bool returns_value;
+    int return_words;
 } codegen_t;
 
+static char *_function_name(const char *name);
 static void _expr(codegen_t *gen, node_t *node, int dst);
 static void _stmt(codegen_t *gen, node_t *node);
 
@@ -28,10 +29,18 @@ static void _imm(codegen_t *gen, uint32_t value, int dst)
     fprintf(gen->out, "    movir 0x%" PRIx32 ", r%d\n", value, dst);
 }
 
-static void _move(codegen_t *gen, int src, int dst)
+static void _constant(codegen_t *gen, uint64_t value, int dst, int words)
+{
+    if (words == 2)
+        fprintf(gen->out, "    movirl 0x%" PRIx64 ", r%d\n", value, dst);
+    else
+        _imm(gen, (uint32_t) value, dst);
+}
+
+static void _move(codegen_t *gen, int src, int dst, int words)
 {
     if (src != dst)
-        fprintf(gen->out, "    movrr r%d, r%d\n", src, dst);
+        fprintf(gen->out, "    %s r%d, r%d\n", words == 2 ? "movrrl" : "movrr", src, dst);
 }
 
 static void _binary(codegen_t *gen, const char *op, int lhs, int rhs, int dst)
@@ -64,28 +73,53 @@ static void _branch(codegen_t *gen, int reg, bool when_true, const char *label)
     fprintf(gen->out, "    %s r%d, 0, %s\n", when_true ? "jneri" : "jeri", reg, label);
 }
 
-static bool _is_word(type_t *ty)
+static int _words(type_t *ty)
 {
-    return is_integer(ty) && ty->size <= 4;
+    return ty->size == 8 ? 2 : 1;
 }
 
-static void _cast_word(codegen_t *gen, type_t *ty, int dst)
+static bool _is_supported(type_t *ty)
+{
+    return is_integer(ty) || ty->kind == TYPE_VOID;
+}
+
+static void _truth(codegen_t *gen, node_t *node, int reg)
+{
+    _expr(gen, node, reg);
+    if (_words(node->ty) == 2)
+        _binary(gen, "or", reg, reg + 1, reg);
+}
+
+static void _cast_integer(codegen_t *gen, type_t *from, type_t *to, int dst)
 {
     int tmp = dst + 1;
-    if (ty->size == 4)
-        return;
-
-    _reserve(gen, tmp);
-    if (ty->kind == TYPE_BOOL) {
+    if (to->kind == TYPE_BOOL) {
+        if (_words(from) == 2)
+            _binary(gen, "or", dst, dst + 1, dst);
+        _reserve(gen, tmp);
         _imm(gen, 0, tmp);
         _binary(gen, "ne", dst, tmp, dst);
         return;
     }
 
-    uint32_t sign = UINT32_C(1) << (ty->size * 8 - 1);
+    if (_words(to) == 2 && _words(from) == 1) {
+        _imm(gen, 0, tmp);
+        if (!from->is_unsigned && from->kind != TYPE_BOOL) {
+            _reserve(gen, tmp + 1);
+            _binary(gen, "lti", dst, tmp, tmp + 1);
+            _binary(gen, "sub", tmp, tmp + 1, tmp);
+        }
+        return;
+    }
+
+    if (to->size >= 4)
+        return;
+
+    _reserve(gen, tmp);
+    uint32_t sign = UINT32_C(1) << (to->size * 8 - 1);
     _imm(gen, 2 * sign - 1, tmp);
     _binary(gen, "and", dst, tmp, dst);
-    if (!ty->is_unsigned) {
+    if (!to->is_unsigned) {
         _imm(gen, sign, tmp);
         _binary(gen, "xor", dst, tmp, dst);
         _binary(gen, "sub", dst, tmp, dst);
@@ -98,37 +132,47 @@ static void _require_local(node_t *node)
         error_tok(node->tok, "ORBIT code generation requires a scalar local variable here");
 }
 
-static const char *_binary_opcode(node_t *node)
+static const char *_binary_opcode(node_t *node, int words)
 {
+    bool wide = words == 2;
+    bool is_unsigned = node->lhs->ty->is_unsigned;
     switch (node->kind) {
     case NODE_ADD:
-        return "add";
+        return wide ? "addl" : "add";
     case NODE_SUB:
-        return "sub";
+        return wide ? "subl" : "sub";
     case NODE_MUL:
-        return "mul";
+        return wide ? "mull" : "mul";
     case NODE_DIV:
-        return node->ty->is_unsigned ? "divu" : "divi";
+        if (wide)
+            return is_unsigned ? "divul" : "divl";
+        return is_unsigned ? "divu" : "divi";
     case NODE_MOD:
-        return node->ty->is_unsigned ? "modu" : "modi";
+        if (wide)
+            return is_unsigned ? "modul" : "modl";
+        return is_unsigned ? "modu" : "modi";
     case NODE_BITAND:
-        return "and";
+        return wide ? "andl" : "and";
     case NODE_BITOR:
-        return "or";
+        return wide ? "orl" : "or";
     case NODE_BITXOR:
-        return "xor";
+        return wide ? "xorl" : "xor";
     case NODE_SHL:
-        return "shl";
+        return wide ? "shll" : "shl";
     case NODE_SHR:
-        return "shr";
+        return wide ? "shrl" : "shr";
     case NODE_EQ:
         return "eq";
     case NODE_NE:
         return "ne";
     case NODE_LT:
-        return node->lhs->ty->is_unsigned ? "ltu" : "lti";
+        if (wide)
+            return is_unsigned ? "ltul" : "ltl";
+        return is_unsigned ? "ltu" : "lti";
     case NODE_LE:
-        return node->lhs->ty->is_unsigned ? "lteu" : "ltei";
+        if (wide)
+            return is_unsigned ? "lteul" : "ltel";
+        return is_unsigned ? "lteu" : "ltei";
     default:
         UNREACHABLE();
     }
@@ -136,82 +180,114 @@ static const char *_binary_opcode(node_t *node)
 
 static void _binary_expr(codegen_t *gen, node_t *node, int dst)
 {
-    int rhs = dst + 1;
+    int words = _words(node->lhs->ty);
+    int rhs = dst + words;
     _expr(gen, node->lhs, dst);
     _expr(gen, node->rhs, rhs);
 
+    const char *op = _binary_opcode(node, words);
     if (node->kind == NODE_SHR && !node->lhs->ty->is_unsigned) {
         int sign = rhs + 1;
         int zero = sign + 1;
+        const char *xor = words == 2 ? "xorl" : "xor";
         _reserve(gen, zero);
         _imm(gen, 0, zero);
-        _binary(gen, "lti", dst, zero, sign);
+        _binary(gen, "lti", dst + words - 1, zero, sign);
         _binary(gen, "sub", zero, sign, sign);
-        _binary(gen, "xor", dst, sign, dst);
-        _binary(gen, "shr", dst, rhs, dst);
-        _binary(gen, "xor", dst, sign, dst);
+        if (words == 2)
+            _move(gen, sign, zero, 1);
+        _binary(gen, xor, dst, sign, dst);
+        _binary(gen, op, dst, rhs, dst);
+        _binary(gen, xor, dst, sign, dst);
         return;
     }
-    _binary(gen, _binary_opcode(node), dst, rhs, dst);
+    if (words == 2 && (node->kind == NODE_EQ || node->kind == NODE_NE)) {
+        _binary(gen, "xorl", dst, rhs, dst);
+        _binary(gen, "or", dst, dst + 1, dst);
+        _imm(gen, 0, rhs);
+    }
+    _binary(gen, op, dst, rhs, dst);
+}
+
+static void _call(codegen_t *gen, node_t *node, int dst)
+{
+    node_t *callee = node->lhs;
+    if (callee->kind != NODE_VAR || !callee->var->is_function || node->func_ty->is_variadic)
+        error_tok(node->tok, "ORBIT code generation requires a direct, non-variadic call");
+
+    int reg = dst;
+    for (node_t *arg = node->args; arg; arg = arg->next) {
+        _expr(gen, arg, reg);
+        reg += _words(arg->ty);
+    }
+    char *symbol = _function_name(callee->var->name);
+    fprintf(gen->out, "    call %s, r%d\n", symbol, dst);
+    free(symbol);
 }
 
 static void _expr(codegen_t *gen, node_t *node, int dst)
 {
-    if (node->ty && !_is_word(node->ty) && node->ty->kind != TYPE_VOID)
+    if (node->ty && !_is_supported(node->ty))
         error_tok(node->tok, "unsupported expression type for ORBIT code generation");
 
-    _reserve(gen, dst);
+    int words = node->ty ? _words(node->ty) : 1;
+    _reserve(gen, dst + words - 1);
     switch (node->kind) {
     case NODE_NULL_EXPR:
         return;
     case NODE_NUM:
-        _imm(gen, (uint32_t) node->val, dst);
+        _constant(gen, node->val, dst, words);
         return;
     case NODE_VAR:
         _require_local(node);
-        _move(gen, node->var->offset, dst);
+        _move(gen, node->var->offset, dst, words);
         return;
     case NODE_MEMZERO:
-        if (!_is_word(node->var->ty))
+        if (!is_integer(node->var->ty))
             error_tok(node->tok, "unsupported local initializer for ORBIT code generation");
-        _imm(gen, 0, node->var->offset);
+        _constant(gen, 0, node->var->offset, _words(node->var->ty));
         return;
     case NODE_ASSIGN:
         _require_local(node->lhs);
         _expr(gen, node->rhs, dst);
-        _move(gen, dst, node->lhs->var->offset);
+        _move(gen, dst, node->lhs->var->offset, words);
         return;
     case NODE_CAST:
         _expr(gen, node->lhs, dst);
         if (node->ty->kind != TYPE_VOID)
-            _cast_word(gen, node->ty, dst);
+            _cast_integer(gen, node->lhs->ty, node->ty, dst);
         return;
     case NODE_COMMA:
         _expr(gen, node->lhs, dst);
         _expr(gen, node->rhs, dst);
         return;
     case NODE_NEG:
-    case NODE_NOT:
         _expr(gen, node->lhs, dst);
+        _reserve(gen, dst + 2 * words - 1);
+        _constant(gen, 0, dst + words, words);
+        _binary(gen, words == 2 ? "subl" : "sub", dst + words, dst, dst);
+        return;
+    case NODE_NOT:
+        _truth(gen, node->lhs, dst);
         _reserve(gen, dst + 1);
         _imm(gen, 0, dst + 1);
-        if (node->kind == NODE_NEG)
-            _binary(gen, "sub", dst + 1, dst, dst);
-        else
-            _binary(gen, "eq", dst, dst + 1, dst);
+        _binary(gen, "eq", dst, dst + 1, dst);
         return;
     case NODE_BITNOT:
         _expr(gen, node->lhs, dst);
-        fprintf(gen->out, "    not r%d, r%d\n", dst, dst);
+        fprintf(gen->out, "    %s r%d, r%d\n", words == 2 ? "notl" : "not", dst, dst);
+        return;
+    case NODE_FUNCALL:
+        _call(gen, node, dst);
         return;
     case NODE_LOGAND:
     case NODE_LOGOR: {
         bool is_or = node->kind == NODE_LOGOR;
         char *short_circuit = _label(gen);
         char *end = _label(gen);
-        _expr(gen, node->lhs, dst);
+        _truth(gen, node->lhs, dst);
         _branch(gen, dst, is_or, short_circuit);
-        _expr(gen, node->rhs, dst);
+        _truth(gen, node->rhs, dst);
         _branch(gen, dst, is_or, short_circuit);
         _imm(gen, !is_or, dst);
         _jump(gen, end);
@@ -223,7 +299,7 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
     case NODE_COND: {
         char *otherwise = _label(gen);
         char *end = _label(gen);
-        _expr(gen, node->cond, dst);
+        _truth(gen, node->cond, dst);
         _branch(gen, dst, false, otherwise);
         _expr(gen, node->then, dst);
         _jump(gen, end);
@@ -267,15 +343,15 @@ static void _stmt(codegen_t *gen, node_t *node)
     case NODE_RETURN:
         if (node->lhs) {
             _expr(gen, node->lhs, tmp);
-            if (gen->returns_value)
-                _move(gen, tmp, 0);
+            if (gen->return_words)
+                _move(gen, tmp, 0, gen->return_words);
         }
         fprintf(gen->out, "    ret\n");
         return;
     case NODE_IF: {
         char *otherwise = _label(gen);
         char *end = node->els ? _label(gen) : otherwise;
-        _expr(gen, node->cond, tmp);
+        _truth(gen, node->cond, tmp);
         _branch(gen, tmp, false, otherwise);
         _stmt(gen, node->then);
         if (node->els) {
@@ -295,7 +371,7 @@ static void _stmt(codegen_t *gen, node_t *node)
             _stmt(gen, node->init);
         _place(gen, start);
         if (node->kind == NODE_FOR && node->cond) {
-            _expr(gen, node->cond, tmp);
+            _truth(gen, node->cond, tmp);
             _branch(gen, tmp, false, end);
         }
         _stmt(gen, node->then);
@@ -303,7 +379,7 @@ static void _stmt(codegen_t *gen, node_t *node)
         if (node->inc)
             _expr(gen, node->inc, tmp);
         if (node->kind == NODE_DO) {
-            _expr(gen, node->cond, tmp);
+            _truth(gen, node->cond, tmp);
             _branch(gen, tmp, true, start);
         } else {
             _jump(gen, start);
@@ -339,16 +415,30 @@ static char *_function_name(const char *name)
 static void _function(obj_t *fn, FILE *out)
 {
     type_t *result = fn->ty->return_ty;
-    bool returns_value = result->kind != TYPE_VOID;
-    if (returns_value && !_is_word(result))
+    if (!_is_supported(result))
         error_tok(fn->ty->name, "unsupported return type for ORBIT code generation");
-    if (fn->params || fn->va_area || fn->is_constructor)
+    if (fn->va_area || fn->is_constructor)
         error_tok(fn->ty->name, "unsupported function declaration for ORBIT code generation");
 
-    int next_reg = returns_value;
-    for (obj_t *local = fn->locals; local; local = local->next) {
-        if (local != fn->alloca_bottom)
-            local->offset = next_reg++;
+    int args = 0;
+    for (obj_t *param = fn->params; param; param = param->next) {
+        if (!is_integer(param->ty))
+            error_tok(fn->ty->name, "unsupported parameter type for ORBIT code generation");
+        param->offset = args;
+        args += _words(param->ty);
+    }
+
+    bool is_main = !strcmp(fn->name, "main");
+    if (is_main && args)
+        error_tok(fn->ty->name, "ORBIT entry function must take no arguments");
+
+    int return_words = result->kind == TYPE_VOID ? 0 : _words(result);
+    int next_reg = MAX(args, return_words);
+    for (obj_t *local = fn->locals; local != fn->params; local = local->next) {
+        if (local != fn->alloca_bottom) {
+            local->offset = next_reg;
+            next_reg += _words(local->ty);
+        }
     }
 
     char *body;
@@ -357,17 +447,17 @@ static void _function(obj_t *fn, FILE *out)
     if (!stream)
         error("cannot create function output: %s", strerror(errno));
     codegen_t gen
-        = {.out = stream, .first_temp = next_reg, .regs = next_reg, .returns_value = returns_value};
+        = {.out = stream, .first_temp = next_reg, .regs = next_reg, .return_words = return_words};
 
     _stmt(&gen, fn->body);
-    if (returns_value && !strcmp(fn->name, "main"))
-        _imm(&gen, 0, 0);
+    if (is_main && return_words)
+        _constant(&gen, 0, 0, return_words);
     fprintf(stream, "    ret\n");
     if (fclose(stream))
         error("cannot finish function output: %s", strerror(errno));
 
     char *symbol = _function_name(fn->name);
-    fprintf(out, "\n.func %s, args=0, regs=%d, returns=%d\n", symbol, gen.regs, returns_value);
+    fprintf(out, "\n.func %s, args=%d, regs=%d, returns=%d\n", symbol, args, gen.regs, return_words);
     fwrite(body, 1, size, out);
     fputs(".end\n", out);
     free(symbol);
