@@ -10,7 +10,6 @@
 #include <assert.h>
 #include <ctype.h>
 #include <errno.h>
-#include <glob.h>
 #include <libgen.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -392,8 +391,6 @@ void hashmap_test(void);
 bool file_exists(char *path);
 
 extern string_array_t include_paths;
-extern bool opt_fpic;
-extern bool opt_fcommon;
 extern char *base_file;
 
 #endif

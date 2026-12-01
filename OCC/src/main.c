@@ -9,14 +9,9 @@ typedef enum {
     FILE_NONE,
     FILE_C,
     FILE_ASM,
-    FILE_OBJ,
-    FILE_AR,
-    FILE_DSO,
 } file_type_t;
 
 string_array_t include_paths;
-bool opt_fcommon = true;
-bool opt_fpic;
 
 static file_type_t _opt_x;
 static string_array_t _opt_include;
@@ -29,13 +24,10 @@ static bool _opt_s;
 static bool _opt_c;
 static bool _opt_cc1;
 static bool _opt_hash_hash_hash;
-static bool _opt_static;
-static bool _opt_shared;
 static char *_opt_mf;
 static char *_opt_mt;
 static char *_opt_o;
 
-static string_array_t _ld_extra_args;
 static string_array_t _std_include_paths;
 
 char *base_file;
@@ -46,7 +38,7 @@ static string_array_t _tmpfiles;
 
 static void _usage(int status)
 {
-    fprintf(stderr, "occ [ -o <path> ] <file>\n");
+    fprintf(stderr, "occ [-S | -E | -M] [-o path] input\n");
     exit(status);
 }
 
@@ -60,7 +52,6 @@ static bool _take_arg(char *arg)
         "-x",
         "-MF",
         "-MT",
-        "-Xlinker",
     };
 
     for (int i = 0; i < sizeof(x) / sizeof(*x); i++)
@@ -168,16 +159,6 @@ static void _parse_args(int argc, char **argv)
             continue;
         }
 
-        if (!strcmp(argv[i], "-fcommon")) {
-            opt_fcommon = true;
-            continue;
-        }
-
-        if (!strcmp(argv[i], "-fno-common")) {
-            opt_fcommon = false;
-            continue;
-        }
-
         if (!strcmp(argv[i], "-c")) {
             _opt_c = true;
             continue;
@@ -228,20 +209,9 @@ static void _parse_args(int argc, char **argv)
             continue;
         }
 
-        if (!strncmp(argv[i], "-l", 2) || !strncmp(argv[i], "-Wl,", 4)) {
-            strarray_push(&_input_paths, argv[i]);
-            continue;
-        }
-
-        if (!strcmp(argv[i], "-Xlinker")) {
-            strarray_push(&_ld_extra_args, argv[++i]);
-            continue;
-        }
-
-        if (!strcmp(argv[i], "-s")) {
-            strarray_push(&_ld_extra_args, "-s");
-            continue;
-        }
+        if (!strncmp(argv[i], "-l", 2) || !strncmp(argv[i], "-Wl,", 4)
+            || !strcmp(argv[i], "-Xlinker"))
+            error("linking is not supported for ORBIT packages");
 
         if (!strcmp(argv[i], "-M")) {
             _opt_m = true;
@@ -284,11 +254,6 @@ static void _parse_args(int argc, char **argv)
             continue;
         }
 
-        if (!strcmp(argv[i], "-fpic") || !strcmp(argv[i], "-fPIC")) {
-            opt_fpic = true;
-            continue;
-        }
-
         if (!strcmp(argv[i], "-cc1-input")) {
             base_file = argv[++i];
             continue;
@@ -304,29 +269,8 @@ static void _parse_args(int argc, char **argv)
             continue;
         }
 
-        if (!strcmp(argv[i], "-static")) {
-            _opt_static = true;
-            strarray_push(&_ld_extra_args, "-static");
-            continue;
-        }
-
-        if (!strcmp(argv[i], "-shared")) {
-            _opt_shared = true;
-            strarray_push(&_ld_extra_args, "-shared");
-            continue;
-        }
-
-        if (!strcmp(argv[i], "-L")) {
-            strarray_push(&_ld_extra_args, "-L");
-            strarray_push(&_ld_extra_args, argv[++i]);
-            continue;
-        }
-
-        if (!strncmp(argv[i], "-L", 2)) {
-            strarray_push(&_ld_extra_args, "-L");
-            strarray_push(&_ld_extra_args, argv[i] + 2);
-            continue;
-        }
+        if (!strcmp(argv[i], "-static") || !strcmp(argv[i], "-shared") || !strncmp(argv[i], "-L", 2))
+            error("linking is not supported for ORBIT packages");
 
         if (!strcmp(argv[i], "-hashmap-test")) {
             hashmap_test();
@@ -411,16 +355,23 @@ static void _run_subprocess(char **argv)
         fprintf(stderr, "\n");
     }
 
-    if (fork() == 0) {
+    pid_t child = fork();
+    if (child == -1)
+        error("fork failed: %s", strerror(errno));
+    if (child == 0) {
         execvp(argv[0], argv);
         fprintf(stderr, "exec failed: %s: %s\n", argv[0], strerror(errno));
         _exit(1);
     }
 
     int status;
-    while (wait(&status) > 0)
-        ;
-    if (status != 0)
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    if (waited == -1)
+        error("waitpid failed: %s", strerror(errno));
+    if (!WIFEXITED(status) || WEXITSTATUS(status))
         exit(1);
 }
 
@@ -485,8 +436,11 @@ static void _print_dependencies(void)
     FILE *out = _open_file(path);
     if (_opt_mt)
         fprintf(out, "%s:", _opt_mt);
-    else
-        fprintf(out, "%s:", _quote_makefile(_replace_extn(base_file, ".o")));
+    else {
+        char *target = _opt_md && _opt_o ? _opt_o
+                                         : _replace_extn(base_file, _opt_s ? ".oasm" : ".exe");
+        fprintf(out, "%s:", _quote_makefile(target));
+    }
 
     file_t **files = get_input_files();
 
@@ -578,19 +532,11 @@ static void _cc1(void)
 
 static void _assemble(char *input, char *output)
 {
-    char *cmd[] = {"as", "-c", input, "-o", output, NULL};
+    char *assembler = getenv("OASM");
+    if (!assembler || !*assembler)
+        assembler = "oasm";
+    char *cmd[] = {assembler, "-o", output, input, NULL};
     _run_subprocess(cmd);
-}
-
-static char *_find_file(char *pattern)
-{
-    char *path = NULL;
-    glob_t buf = {};
-    glob(pattern, 0, NULL, &buf);
-    if (buf.gl_pathc > 0)
-        path = strdup(buf.gl_pathv[buf.gl_pathc - 1]);
-    globfree(&buf);
-    return path;
 }
 
 bool file_exists(char *path)
@@ -599,114 +545,14 @@ bool file_exists(char *path)
     return !stat(path, &st);
 }
 
-static char *_find_libpath(void)
-{
-    if (file_exists("/usr/lib/x86_64-linux-gnu/crti.o"))
-        return "/usr/lib/x86_64-linux-gnu";
-    if (file_exists("/usr/lib64/crti.o"))
-        return "/usr/lib64";
-    error("library path is not found");
-}
-
-static char *_find_gcc_libpath(void)
-{
-    char *paths[] = {
-        "/usr/lib/gcc/x86_64-linux-gnu/*/crtbegin.o",
-        "/usr/lib/gcc/x86_64-pc-linux-gnu/*/crtbegin.o",
-        "/usr/lib/gcc/x86_64-redhat-linux/*/crtbegin.o",
-    };
-
-    for (int i = 0; i < sizeof(paths) / sizeof(*paths); i++) {
-        char *path = _find_file(paths[i]);
-        if (path)
-            return dirname(path);
-    }
-
-    error("gcc library path is not found");
-}
-
-static void _run_linker(string_array_t *inputs, char *output)
-{
-    string_array_t arr = {};
-
-    strarray_push(&arr, "ld");
-    strarray_push(&arr, "-o");
-    strarray_push(&arr, output);
-    strarray_push(&arr, "-m");
-    strarray_push(&arr, "elf_x86_64");
-
-    char *libpath = _find_libpath();
-    char *gcc_libpath = _find_gcc_libpath();
-
-    if (_opt_shared) {
-        strarray_push(&arr, format("%s/crti.o", libpath));
-        strarray_push(&arr, format("%s/crtbeginS.o", gcc_libpath));
-    } else {
-        strarray_push(&arr, format("%s/crt1.o", libpath));
-        strarray_push(&arr, format("%s/crti.o", libpath));
-        strarray_push(&arr, format("%s/crtbegin.o", gcc_libpath));
-    }
-
-    strarray_push(&arr, format("-L%s", gcc_libpath));
-    strarray_push(&arr, "-L/usr/lib/x86_64-linux-gnu");
-    strarray_push(&arr, "-L/usr/lib64");
-    strarray_push(&arr, "-L/lib64");
-    strarray_push(&arr, "-L/usr/lib/x86_64-linux-gnu");
-    strarray_push(&arr, "-L/usr/lib/x86_64-pc-linux-gnu");
-    strarray_push(&arr, "-L/usr/lib/x86_64-redhat-linux");
-    strarray_push(&arr, "-L/usr/lib");
-    strarray_push(&arr, "-L/lib");
-
-    if (!_opt_static) {
-        strarray_push(&arr, "-dynamic-linker");
-        strarray_push(&arr, "/lib64/ld-linux-x86-64.so.2");
-    }
-
-    for (int i = 0; i < _ld_extra_args.len; i++)
-        strarray_push(&arr, _ld_extra_args.data[i]);
-
-    for (int i = 0; i < inputs->len; i++)
-        strarray_push(&arr, inputs->data[i]);
-
-    if (_opt_static) {
-        strarray_push(&arr, "--start-group");
-        strarray_push(&arr, "-lgcc");
-        strarray_push(&arr, "-lgcc_eh");
-        strarray_push(&arr, "-lc");
-        strarray_push(&arr, "--end-group");
-    } else {
-        strarray_push(&arr, "-lc");
-        strarray_push(&arr, "-lgcc");
-        strarray_push(&arr, "--as-needed");
-        strarray_push(&arr, "-lgcc_s");
-        strarray_push(&arr, "--no-as-needed");
-    }
-
-    if (_opt_shared)
-        strarray_push(&arr, format("%s/crtendS.o", gcc_libpath));
-    else
-        strarray_push(&arr, format("%s/crtend.o", gcc_libpath));
-
-    strarray_push(&arr, format("%s/crtn.o", libpath));
-    strarray_push(&arr, NULL);
-
-    _run_subprocess(arr.data);
-}
-
 static file_type_t _get_file_type(char *filename)
 {
     if (_opt_x != FILE_NONE)
         return _opt_x;
 
-    if (_endswith(filename, ".a"))
-        return FILE_AR;
-    if (_endswith(filename, ".so"))
-        return FILE_DSO;
-    if (_endswith(filename, ".o"))
-        return FILE_OBJ;
     if (_endswith(filename, ".c"))
         return FILE_C;
-    if (_endswith(filename, ".s"))
+    if (_endswith(filename, ".oasm") || _endswith(filename, ".s"))
         return FILE_ASM;
 
     error("<command line>: unknown file extension: %s", filename);
@@ -724,78 +570,40 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    if (_input_paths.len > 1 && _opt_o && (_opt_c || _opt_s | _opt_e))
-        error("cannot specify '-o' with '-c,' '-S' or '-E' with multiple files");
-
-    string_array_t ld_args = {};
+    bool preprocess_only = _opt_e || _opt_m;
+    bool package = !preprocess_only && !_opt_s;
+    if (package && _opt_c)
+        error("ORBIT has no relocatable object output; use -S to emit OASM");
+    if (_input_paths.len > 1 && (package || _opt_o))
+        error("this output mode requires a single input file");
+    if (package && _opt_o && !strcmp(_opt_o, "-"))
+        error("ORBIT package output requires a file path");
 
     for (int i = 0; i < _input_paths.len; i++) {
         char *input = _input_paths.data[i];
-
-        if (!strncmp(input, "-l", 2)) {
-            strarray_push(&ld_args, input);
-            continue;
-        }
-
-        if (!strncmp(input, "-Wl,", 4)) {
-            char *s = strdup(input + 4);
-            char *arg = strtok(s, ",");
-            while (arg) {
-                strarray_push(&ld_args, arg);
-                arg = strtok(NULL, ",");
-            }
-            continue;
-        }
-
-        char *output;
-        if (_opt_o)
-            output = _opt_o;
-        else if (_opt_s)
-            output = _replace_extn(input, ".s");
-        else
-            output = _replace_extn(input, ".o");
-
         file_type_t type = _get_file_type(input);
 
-        if (type == FILE_OBJ || type == FILE_AR || type == FILE_DSO) {
-            strarray_push(&ld_args, input);
-            continue;
-        }
-
-        if (type == FILE_ASM) {
-            if (!_opt_s)
-                _assemble(input, output);
-            continue;
-        }
-
-        assert(type == FILE_C);
-
-        if (_opt_e || _opt_m) {
+        if (preprocess_only) {
+            if (type != FILE_C)
+                error("preprocessing requires C input");
             _run_cc1(argc, argv, input, NULL);
             continue;
         }
 
-        if (_opt_s) {
+        char *output = _opt_o ? _opt_o : _replace_extn(input, package ? ".exe" : ".oasm");
+        if (type == FILE_ASM) {
+            if (package)
+                _assemble(input, output);
+            continue;
+        }
+
+        if (package) {
+            char *assembly = _create_tmpfile();
+            _run_cc1(argc, argv, input, assembly);
+            _assemble(assembly, output);
+        } else {
             _run_cc1(argc, argv, input, output);
-            continue;
         }
-
-        if (_opt_c) {
-            char *tmp = _create_tmpfile();
-            _run_cc1(argc, argv, input, tmp);
-            _assemble(tmp, output);
-            continue;
-        }
-
-        char *tmp1 = _create_tmpfile();
-        char *tmp2 = _create_tmpfile();
-        _run_cc1(argc, argv, input, tmp1);
-        _assemble(tmp1, tmp2);
-        strarray_push(&ld_args, tmp2);
-        continue;
     }
-
-    if (ld_args.len > 0)
-        _run_linker(&ld_args, _opt_o ? _opt_o : "a.out");
     return 0;
 }
