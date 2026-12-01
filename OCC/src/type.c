@@ -110,7 +110,7 @@ type_t *copy_type(type_t *ty)
 
 type_t *pointer_to(type_t *base)
 {
-    type_t *ty = _new_type(TYPE_PTR, 8, 8);
+    type_t *ty = _new_type(TYPE_PTR, 4, 4);
     ty->base = base;
     ty->is_unsigned = true;
     return ty;
@@ -274,14 +274,9 @@ void add_type(node_t *node)
     case NODE_MEMBER:
         node->ty = node->member->ty;
         return;
-    case NODE_ADDR: {
-        type_t *ty = node->lhs->ty;
-        if (ty->kind == TYPE_ARRAY)
-            node->ty = pointer_to(ty->base);
-        else
-            node->ty = pointer_to(ty);
+    case NODE_ADDR:
+        node->ty = pointer_to(node->lhs->ty);
         return;
-    }
     case NODE_DEREF:
         if (!node->lhs->ty->base)
             error_tok(node->tok, "invalid pointer dereference");

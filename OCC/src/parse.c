@@ -2274,8 +2274,7 @@ static node_t *_new_sub(node_t *lhs, node_t *rhs, token_t *tok)
     }
 
     if (lhs->ty->base && rhs->ty->base) {
-        node_t *node = _new_binary(NODE_SUB, lhs, rhs, tok);
-        node->ty = ty_long;
+        node_t *node = _new_binary(NODE_SUB, new_cast(lhs, ty_long), new_cast(rhs, ty_long), tok);
         return _new_binary(NODE_DIV, node, _new_num(lhs->ty->base->size, tok), tok);
     }
 
