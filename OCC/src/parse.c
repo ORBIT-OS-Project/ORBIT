@@ -2351,8 +2351,13 @@ static node_t *_cast(token_t **rest, token_t *tok)
 
 static node_t *_unary(token_t **rest, token_t *tok)
 {
-    if (equal(tok, "+"))
-        return _cast(rest, tok->next);
+    if (equal(tok, "+")) {
+        node_t *node = _cast(rest, tok->next);
+        add_type(node);
+        if (is_integer(node->ty) && node->ty->size < ty_int->size)
+            return new_cast(node, ty_int);
+        return node;
+    }
 
     if (equal(tok, "-"))
         return _new_unary(NODE_NEG, _cast(rest, tok->next), tok);

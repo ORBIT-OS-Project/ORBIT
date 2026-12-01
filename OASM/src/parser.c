@@ -196,7 +196,7 @@ static oasm_status_t _instruction(oasm_context_t *context, ast_t **out)
     status = _advance(context);
     if (status.status != OASM_OK)
         return status;
-    if (current->type == TOKEN_DOT) {
+    if (current->type == TOKEN_DOT && current->column == tok.column + strlen(tok.value)) {
         status = _advance(context);
         if (status.status != OASM_OK)
             return status;

@@ -250,6 +250,10 @@ void add_type(node_t *node)
     case NODE_BITNOT:
     case NODE_SHL:
     case NODE_SHR:
+        if (is_integer(node->lhs->ty) && node->lhs->ty->size < ty_int->size)
+            node->lhs = new_cast(node->lhs, ty_int);
+        if (node->rhs && is_integer(node->rhs->ty) && node->rhs->ty->size < ty_int->size)
+            node->rhs = new_cast(node->rhs, ty_int);
         node->ty = node->lhs->ty;
         return;
     case NODE_VAR:
