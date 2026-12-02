@@ -160,6 +160,8 @@ TEST("Diagnostic for unsupported floating-point expressions")
 
 LANGUAGE_TEST("Alignment", alignment)
 LANGUAGE_TEST("Integer operators", arithmetic)
+LANGUAGE_TEST("Packed and aligned type attributes", attributes)
+LANGUAGE_TEST("Bitfield layout", bitfield_layout)
 LANGUAGE_TEST("Type compatibility builtins", builtins)
 LANGUAGE_TEST("Integer and pointer casts", casts)
 LANGUAGE_TEST("Compound literals", compound_literals)
@@ -187,3 +189,164 @@ LANGUAGE_TEST("Variables and lexical scope", variables)
 LANGUAGE_TEST("Macro expansion", macros)
 LANGUAGE_TEST("Line directives", line_directives)
 LANGUAGE_TEST("Pragma once", pragma_once)
+
+#define DRIVER_DIR "test/codegen/driver/"
+#define PREPROCESS_INPUT DRIVER_DIR "preprocess.c"
+#define PRIMARY_HEADER DRIVER_DIR "primary/value.h"
+#define SECONDARY_HEADER DRIVER_DIR "secondary/value.h"
+
+static void _expect_occ_output(char *args[], int expected_status, const char *expected)
+{
+    char *output;
+    int status = _run_occ(args, true, &output);
+    bool found = strstr(output, expected) != NULL;
+    if (status != expected_status || !found)
+        fprintf(
+            stderr,
+            "OCC exited with %d, expected %d and '%s'\n%s",
+            status,
+            expected_status,
+            expected,
+            output);
+    free(output);
+    assert(status == expected_status && found);
+}
+
+TEST("Driver help")
+{
+    _expect_occ_output((char *[]){NULL, "--help", NULL}, 0, "occ [-S | -E | -M]");
+}
+
+TEST("Preprocessor include paths and include_next")
+{
+    char *args[]
+        = {NULL,
+           "-E",
+           "-o",
+           "-",
+           "-I",
+           DRIVER_DIR "primary",
+           "-idirafter",
+           DRIVER_DIR "secondary",
+           PREPROCESS_INPUT,
+           NULL};
+    _expect_occ_output(args, 0, "secondary_marker\nprimary_marker\nCOMMAND_LINE\n");
+}
+
+TEST("Command-line macro definitions and undefinitions")
+{
+    char *args[]
+        = {NULL,
+           "-E",
+           "-I" DRIVER_DIR "primary",
+           "-I" DRIVER_DIR "secondary",
+           "-DCOMMAND_LINE",
+           PREPROCESS_INPUT,
+           NULL};
+    _expect_occ_output(args, 0, "primary_marker\n1\n");
+    args[4] = "-DCOMMAND_LINE=defined_marker";
+    _expect_occ_output(args, 0, "primary_marker\ndefined_marker\n");
+
+    char *undef_args[]
+        = {NULL,
+           "-E",
+           "-I" DRIVER_DIR "primary",
+           "-I" DRIVER_DIR "secondary",
+           "-DCOMMAND_LINE",
+           "-UCOMMAND_LINE",
+           PREPROCESS_INPUT,
+           NULL};
+    _expect_occ_output(undef_args, 0, "primary_marker\nCOMMAND_LINE\n");
+}
+
+TEST("Force inclusion before preprocessing")
+{
+    char *args[]
+        = {NULL,
+           "-E",
+           "-I" DRIVER_DIR "primary",
+           "-I" DRIVER_DIR "secondary",
+           "-include",
+           DRIVER_DIR "force.h",
+           PREPROCESS_INPUT,
+           NULL};
+    _expect_occ_output(args, 0, "primary_marker\nforced_marker\n");
+}
+
+TEST("Preprocess UTF-8 byte order mark")
+{
+    _expect_occ_output((char *[]){NULL, "-E", "-o-", DRIVER_DIR "bom.c", NULL}, 0, "bom_marker\n");
+}
+
+TEST("Make dependencies and phony header targets")
+{
+    char *args[]
+        = {NULL,
+           "-M",
+           "-I" DRIVER_DIR "primary",
+           "-I" DRIVER_DIR "secondary",
+           "-MF",
+           "-",
+           "-MP",
+           PREPROCESS_INPUT,
+           NULL};
+    _expect_occ_output(
+        args,
+        0,
+        "preprocess.exe: \\\n  " PREPROCESS_INPUT " \\\n  " PRIMARY_HEADER
+        " \\\n  " SECONDARY_HEADER "\n\n" PRIMARY_HEADER ":\n\n" SECONDARY_HEADER ":");
+}
+
+TEST("Make dependency target overrides")
+{
+    char *targets[]
+        = {NULL,
+           "-M",
+           "-I" DRIVER_DIR "primary",
+           "-I" DRIVER_DIR "secondary",
+           "-MT",
+           "alpha",
+           "-MT",
+           "beta",
+           PREPROCESS_INPUT,
+           NULL};
+    _expect_occ_output(targets, 0, "alpha beta:");
+
+    char *quoted[]
+        = {NULL,
+           "-M",
+           "-I" DRIVER_DIR "primary",
+           "-I" DRIVER_DIR "secondary",
+           "-MQ",
+           "alpha beta",
+           PREPROCESS_INPUT,
+           NULL};
+    _expect_occ_output(quoted, 0, "alpha\\ beta:");
+}
+
+TEST("Assembly output and transitive inline function emission")
+{
+    char *args[]
+        = {NULL,
+           "-S",
+           "-o-",
+           "-x",
+           "assembler",
+           "-x",
+           "none",
+           "-O",
+           "-Wall",
+           "-std=c11",
+           "-ffreestanding",
+           DRIVER_DIR "inline.c",
+           NULL};
+    char *output;
+    assert(_run_occ(args, true, &output) == 0);
+    assert(strstr(output, ".entry occ_main\n"));
+    assert(strstr(output, ".func occ_live,"));
+    assert(strstr(output, ".func occ_helper,"));
+    assert(!strstr(output, ".func occ_dead,"));
+    assert(!strstr(output, ".func occ_unused,"));
+    free(output);
+    _check_return(DRIVER_DIR "inline.c", 42);
+}

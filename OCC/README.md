@@ -2,8 +2,7 @@
 
 This is a fork of [Rui Ueyama](https://github.com/rui314)'s [chibicc](https://github.com/rui314/chibicc), repurposed to target ORBIT's bytecode.
 
-Build OCC with `make` and run the VM integration tests with `make test`.
-The tests use `libtest.h` and execute packages assembled in memory from OCC's output.
+Build OCC with `make` and run the tests with `make test`. The `libtest.h` suite covers the compiler driver, preprocessing, and freestanding C programs. The runner assembles and executes the C programs in memory in the ORBIT VM.
 
 ```sh
 make -C ../OASM
