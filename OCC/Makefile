@@ -45,16 +45,21 @@ test: $(OCC_BIN) $(VM_RUNNER)
 	$(OCC_BIN) -S -o $(CODEGEN_TEST_DIR)/control.oasm test/codegen/control.c
 	OASM="$(OASM_BIN)" $(OCC_BIN) -o $(CODEGEN_TEST_DIR)/control.exe $(CODEGEN_TEST_DIR)/control.oasm
 	$(VM_RUNNER) $(CODEGEN_TEST_DIR)/control.exe
+	@printf '%s\n' 'PASS: Integer arithmetic and control flow'
 	OASM="$(OASM_BIN)" $(OCC_BIN) -o $(CODEGEN_TEST_DIR)/calls.exe test/codegen/calls.c
 	$(VM_RUNNER) $(CODEGEN_TEST_DIR)/calls.exe
+	@printf '%s\n' 'PASS: Direct calls, recursion, and 64-bit integers'
 	OASM="$(OASM_BIN)" $(OCC_BIN) -o $(CODEGEN_TEST_DIR)/pointers.exe test/codegen/pointers.c
 	$(VM_RUNNER) $(CODEGEN_TEST_DIR)/pointers.exe
+	@printf '%s\n' 'PASS: Stack pointers and local arrays'
 	$(OCC_BIN) -hashmap-test
+	@printf '%s\n' 'PASS: Hash map'
 	@set -e; \
 	printf '%s\n' 'int main(void) { return 1.5; }' | \
 	    $(OCC_BIN) -S -x c -o - - > $(CODEGEN_TEST_DIR)/unsupported.oasm 2> $(CODEGEN_TEST_DIR)/unsupported.err && exit 1; \
 	test ! -s $(CODEGEN_TEST_DIR)/unsupported.oasm; \
 	grep -q 'unsupported expression type' $(CODEGEN_TEST_DIR)/unsupported.err
+	@printf '%s\n' 'PASS: Diagnostic for unsupported floating-point expressions'
 
 clean:
 	rm -rf $(BUILD_DIR) tmp*
