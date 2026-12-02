@@ -1,21 +1,29 @@
 BUILD_DIR ?= build
 OUTPUT ?= $(BUILD_DIR)/initrd.tar.gz
-OASM_SOURCE ?= ../OASM
-OASM_BUILD := $(abspath $(BUILD_DIR)/oasm)
-OASM ?= $(OASM_BUILD)/bin/oasm
-OASM_DEP := $(filter $(OASM_BUILD)/bin/oasm,$(OASM))
-PROGRAMS := $(patsubst apps/%.oasm,$(BUILD_DIR)/apps/%.orb,$(wildcard apps/*.oasm))
+OCC_SOURCE ?= ../OCC
+SYSTEM_DIR ?= ../SYSTEM
+OCC_BUILD := $(abspath $(BUILD_DIR)/occ)
+OCC ?= $(OCC_BUILD)/bin/occ
+OCC_DEP := $(filter $(OCC_BUILD)/bin/occ,$(OCC))
+PROGRAMS := $(patsubst apps/%.c,$(BUILD_DIR)/apps/%.orb,$(wildcard apps/*.c))
+APP_HEADERS := $(wildcard include/*.h) $(SYSTEM_DIR)/include/GUI/ogd.h $(SYSTEM_DIR)/include/GUI/surface.h \
+               $(OCC_SOURCE)/include/stdint.h $(OCC_SOURCE)/include/stddef.h
 
 .PHONY: all clean FORCE
 
 all: $(OUTPUT)
 
-$(OASM_BUILD)/bin/oasm: FORCE
-	$(MAKE) -C "$(OASM_SOURCE)" BUILD_DIR="$(OASM_BUILD)"
+$(OCC_BUILD)/bin/occ: FORCE
+	$(MAKE) -C "$(OCC_SOURCE)" BUILD_DIR="$(OCC_BUILD)" SYSTEM_DIR="$(abspath $(SYSTEM_DIR))"
 
-$(BUILD_DIR)/apps/%.orb: apps/%.oasm $(OASM_DEP)
+$(BUILD_DIR)/apps/about.orb: PACKAGE_NAME := About ORBIT
+$(BUILD_DIR)/apps/gui-demo.orb: PACKAGE_NAME := GUI Demo
+
+$(BUILD_DIR)/apps/%.orb: apps/%.c $(APP_HEADERS) $(OCC_DEP) Makefile
 	mkdir -p "$(@D)"
-	$(OASM) -o "$@" "$<"
+	$(OCC) -Iinclude -I"$(SYSTEM_DIR)/include" -I"$(OCC_SOURCE)/include" \
+		--package-name "$(or $(PACKAGE_NAME),$*)" --package-author ORBIT --package-version 1.0 \
+		-o "$@" "$<"
 
 $(OUTPUT): $(PROGRAMS) FORCE
 	mkdir -p "$(@D)"
@@ -33,5 +41,5 @@ $(OUTPUT): $(PROGRAMS) FORCE
 	if ! cmp -s "$$stage/initrd.tar.gz" "$@"; then mv "$$stage/initrd.tar.gz" "$@"; fi
 
 clean:
-	rm -rf "$(BUILD_DIR)/apps" "$(OASM_BUILD)"
+	rm -rf "$(BUILD_DIR)/apps" "$(OCC_BUILD)"
 	rm -f "$(OUTPUT)"
