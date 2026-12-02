@@ -1854,6 +1854,7 @@ static bool _is_const_expr(node_t *node)
     case NODE_SUB:
     case NODE_MUL:
     case NODE_DIV:
+    case NODE_MOD:
     case NODE_BITAND:
     case NODE_BITOR:
     case NODE_BITXOR:

@@ -7,10 +7,11 @@
 #include "libtest.h"
 #include "utils.h"
 
-static int _run_occ(const char *source, bool capture_diagnostics, char **output)
+static int _run_occ(char *args[], bool capture_diagnostics, char **output)
 {
     char *occ = getenv("OCC_TEST_BIN");
     assert(occ);
+    args[0] = occ;
 
     int fds[2];
     assert(pipe(fds) == 0);
@@ -22,10 +23,7 @@ static int _run_occ(const char *source, bool capture_diagnostics, char **output)
             || (capture_diagnostics && dup2(fds[1], STDERR_FILENO) == -1))
             _exit(127);
         close(fds[1]);
-        if (source)
-            execl(occ, occ, "-S", "-o", "-", source, (char *) NULL);
-        else
-            execl(occ, occ, "-hashmap-test", (char *) NULL);
+        execv(occ, args);
         perror(occ);
         _exit(127);
     }
@@ -61,10 +59,11 @@ static void _check_oasm(const char *source, oasm_status_t status)
     assert(status.status == OASM_OK);
 }
 
-static void _check_return(const char *source, uint32_t expected)
+static void _check_return(char *source, uint32_t expected)
 {
     char *assembly;
-    assert(_run_occ(source, false, &assembly) == 0);
+    char *args[] = {NULL, "-S", "-o", "-", "-Iinclude", "-Itest/codegen/language", source, NULL};
+    assert(_run_occ(args, false, &assembly) == 0);
 
     oasm_context_t context = oasm_context_init_from_string(assembly);
     _check_oasm(source, oasm_parse(&context));
@@ -101,7 +100,9 @@ static void _check_return(const char *source, uint32_t expected)
     uint32_t result = task.locals[0];
     _destroy(&task);
 
-    if (opcode != VM_OPCODE_RET || result != expected)
+    if (opcode == VM_OPCODE_RET && expected == 0 && result != 0)
+        fprintf(stderr, "%s:%u: CHECK failed\n", source, result);
+    else if (opcode != VM_OPCODE_RET || result != expected)
         fprintf(
             stderr,
             "%s: expected return value %u, got %u at opcode 0x%x\n",
@@ -130,7 +131,8 @@ TEST("Stack pointers and local arrays")
 TEST("Hash map")
 {
     char *output;
-    int status = _run_occ(NULL, true, &output);
+    char *args[] = {NULL, "-hashmap-test", NULL};
+    int status = _run_occ(args, true, &output);
     if (status)
         fputs(output, stderr);
     free(output);
@@ -140,7 +142,8 @@ TEST("Hash map")
 TEST("Diagnostic for unsupported floating-point expressions")
 {
     char *output;
-    int status = _run_occ("test/codegen/unsupported.c", true, &output);
+    char *args[] = {NULL, "-S", "-o", "-", "test/codegen/unsupported.c", NULL};
+    int status = _run_occ(args, true, &output);
     bool diagnosed = strstr(output, "unsupported expression type") != NULL;
     bool generated = strstr(output, ".entry ") || strstr(output, ".func ");
     if (status != 1 || !diagnosed || generated)
@@ -148,3 +151,39 @@ TEST("Diagnostic for unsupported floating-point expressions")
     free(output);
     assert(status == 1 && diagnosed && !generated);
 }
+
+#define LANGUAGE_TEST(description, entry) \
+    TEST(description) \
+    { \
+        _check_return("test/codegen/language/" #entry ".c", 0); \
+    }
+
+LANGUAGE_TEST("Alignment", alignment)
+LANGUAGE_TEST("Integer operators", arithmetic)
+LANGUAGE_TEST("Type compatibility builtins", builtins)
+LANGUAGE_TEST("Integer and pointer casts", casts)
+LANGUAGE_TEST("Compound literals", compound_literals)
+LANGUAGE_TEST("Type qualifiers", qualifiers)
+LANGUAGE_TEST("Constant expressions", constant_expressions)
+LANGUAGE_TEST("Statements, loops, and jumps", control_flow)
+LANGUAGE_TEST("Declarations and boolean types", declarations)
+LANGUAGE_TEST("Enumerations", enums)
+LANGUAGE_TEST("Function parameters and return values", functions)
+LANGUAGE_TEST("Generic selection", generic_selection)
+LANGUAGE_TEST("Local initializers", initializers)
+LANGUAGE_TEST("Integer and character literals", literals)
+LANGUAGE_TEST("Structure member offsets", member_offsets)
+LANGUAGE_TEST("Pointer arithmetic", pointer_arithmetic)
+LANGUAGE_TEST("Sizeof and the ORBIT data model", sizes)
+LANGUAGE_TEST("Freestanding standard headers", standard_headers)
+LANGUAGE_TEST("Strings and escape sequences", strings)
+LANGUAGE_TEST("Structure layout", struct_layout)
+LANGUAGE_TEST("Typedefs", typedefs)
+LANGUAGE_TEST("Typeof", type_inference)
+LANGUAGE_TEST("Unicode literals and identifiers", unicode)
+LANGUAGE_TEST("Union layout", union_layout)
+LANGUAGE_TEST("Usual arithmetic conversions", arithmetic_conversions)
+LANGUAGE_TEST("Variables and lexical scope", variables)
+LANGUAGE_TEST("Macro expansion", macros)
+LANGUAGE_TEST("Line directives", line_directives)
+LANGUAGE_TEST("Pragma once", pragma_once)
