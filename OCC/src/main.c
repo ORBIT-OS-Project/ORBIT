@@ -25,6 +25,7 @@ static bool _opt_hash_hash_hash;
 static char *_opt_mf;
 static char *_opt_mt;
 static char *_opt_o;
+static package_metadata_t _package = {.name = "app", .author = ""};
 
 static string_array_t _std_include_paths;
 
@@ -38,6 +39,9 @@ static string_array_t _input_paths;
 static void _usage(int status)
 {
     fprintf(stderr, "occ [-c | -E | -M] [-o path] input...\n");
+    fprintf(
+        stderr,
+        "    [--package-name name] [--package-author author] [--package-version major.minor]\n");
     exit(status);
 }
 
@@ -45,6 +49,9 @@ static bool _take_arg(char *arg)
 {
     char *x[] = {
         "-o",
+        "--package-name",
+        "--package-author",
+        "--package-version",
         "-I",
         "-idirafter",
         "-include",
@@ -123,6 +130,28 @@ static char *_quote_makefile(char *s)
     return buf;
 }
 
+static uint32_t _version_number(char *text, char **end)
+{
+    if (*text < '0' || *text > '9')
+        error("expected package version as MAJOR.MINOR");
+    errno = 0;
+    unsigned long number = strtoul(text, end, 10);
+    if (errno || number > UINT32_MAX)
+        error("package version component is out of range");
+    return (uint32_t) number;
+}
+
+static void _parse_version(char *version)
+{
+    char *end;
+    _package.major = _version_number(version, &end);
+    if (*end != '.')
+        error("expected package version as MAJOR.MINOR");
+    _package.minor = _version_number(end + 1, &end);
+    if (*end)
+        error("expected package version as MAJOR.MINOR");
+}
+
 static void _parse_args(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++)
@@ -145,6 +174,21 @@ static void _parse_args(int argc, char **argv)
 
         if (!strcmp(argv[i], "--help"))
             _usage(0);
+
+        if (!strcmp(argv[i], "--package-name")) {
+            _package.name = argv[++i];
+            continue;
+        }
+
+        if (!strcmp(argv[i], "--package-author")) {
+            _package.author = argv[++i];
+            continue;
+        }
+
+        if (!strcmp(argv[i], "--package-version")) {
+            _parse_version(argv[++i]);
+            continue;
+        }
 
         if (!strcmp(argv[i], "-o")) {
             _opt_o = argv[++i];
@@ -655,7 +699,7 @@ int main(int argc, char **argv)
         next = &(*next)->next;
     }
     vm_emitter_t app = {0};
-    link_objects(objects, &app);
+    link_objects(objects, &app, &_package);
     _write_package(&app, output);
     free_vm_emitter(&app);
     return 0;

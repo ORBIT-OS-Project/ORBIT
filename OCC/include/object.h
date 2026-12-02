@@ -88,7 +88,15 @@ void *object_grow(void *buffer, size_t *capacity, size_t element_size);
 void write_object(object_t *object, FILE *out);
 object_t *read_object(const char *data, size_t size, const char *path);
 const char *object_operands(uint32_t opcode);
-void link_objects(object_t *objects, vm_emitter_t *app);
+typedef struct
+{
+    const char *name;
+    const char *author;
+    uint32_t major;
+    uint32_t minor;
+} package_metadata_t;
+
+void link_objects(object_t *objects, vm_emitter_t *app, const package_metadata_t *metadata);
 vm_emit_block_t *emit_main_arguments(vm_emitter_t *app);
 vm_emit_block_t *link_emit_words(
     vm_emitter_t *app, vm_emit_block_t *function, const uint32_t *words, size_t count);

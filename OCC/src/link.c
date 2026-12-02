@@ -231,7 +231,7 @@ static vm_emit_block_t *_startup(
     return start;
 }
 
-void link_objects(object_t *objects, vm_emitter_t *app)
+void link_objects(object_t *objects, vm_emitter_t *app, const package_metadata_t *metadata)
 {
     hash_map_t globals = {};
     data_link_t data = {0};
@@ -317,11 +317,10 @@ void link_objects(object_t *objects, vm_emitter_t *app)
     if (data_size + data_align - 1 > (uint64_t) UINT32_MAX - VM_HEAP_BASE + 1)
         error("linked ORBIT data exceeds the VM heap");
 
-    const char *name = "app";
-    const char *author = "";
-    if (!init_vm_emitter(app, name, author, 0, 0))
+    if (!init_vm_emitter(app, metadata->name, metadata->author, metadata->major, metadata->minor))
         error("out of memory initializing ORBIT bytecode emitter");
-    _layout_data(app, data.first, 2 * sizeof(uint32_t) + strlen(name) + strlen(author));
+    _layout_data(
+        app, data.first, 2 * sizeof(uint32_t) + strlen(metadata->name) + strlen(metadata->author));
 
     for (function_t *fn = entry; fn; fn = fn->link_next) {
         fn->block = new_vm_function(app, fn->name, fn->args, fn->regs, fn->returns);
