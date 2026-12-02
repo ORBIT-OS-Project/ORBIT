@@ -45,13 +45,10 @@ test: $(OCC_BIN) $(VM_RUNNER)
 	$(OCC_BIN) -S -o $(CODEGEN_TEST_DIR)/control.oasm test/codegen/control.c
 	OASM="$(OASM_BIN)" $(OCC_BIN) -o $(CODEGEN_TEST_DIR)/control.exe $(CODEGEN_TEST_DIR)/control.oasm
 	$(VM_RUNNER) $(CODEGEN_TEST_DIR)/control.exe
-	@printf '%s\n' 'PASS: Integer arithmetic and control flow'
 	OASM="$(OASM_BIN)" $(OCC_BIN) -o $(CODEGEN_TEST_DIR)/calls.exe test/codegen/calls.c
 	$(VM_RUNNER) $(CODEGEN_TEST_DIR)/calls.exe
-	@printf '%s\n' 'PASS: Direct calls, recursion, and 64-bit integers'
 	OASM="$(OASM_BIN)" $(OCC_BIN) -o $(CODEGEN_TEST_DIR)/pointers.exe test/codegen/pointers.c
 	$(VM_RUNNER) $(CODEGEN_TEST_DIR)/pointers.exe
-	@printf '%s\n' 'PASS: Stack pointers and local arrays'
 	$(OCC_BIN) -hashmap-test
 	@printf '%s\n' 'PASS: Hash map'
 	@set -e; \

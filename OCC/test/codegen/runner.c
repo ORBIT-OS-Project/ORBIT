@@ -29,5 +29,6 @@ int main(int argc, char **argv)
             stderr, "%s: expected return value 42, got %u at opcode 0x%x\n", argv[1], result, opcode);
         return 1;
     }
+    printf("PASS: ORBIT VM ran %s and returned %u\n", argv[1], result);
     return 0;
 }
