@@ -77,14 +77,21 @@ static void _resolve_data(data_link_t *link, object_t *object, data_ref_t *refs,
     }
 }
 
-static void _words(vm_emitter_t *app, vm_emit_block_t *function, const uint32_t *words, size_t count)
+vm_emit_block_t *link_emit_words(
+    vm_emitter_t *app, vm_emit_block_t *function, const uint32_t *words, size_t count)
 {
-    for (size_t i = 0; i < count; i++)
-        if (!push_vm_word(app, function, words[i]))
+    vm_emit_block_t *first = NULL;
+    for (size_t i = 0; i < count; i++) {
+        vm_emit_block_t *block = push_vm_word(app, function, words[i]);
+        if (!block)
             error("out of memory linking ORBIT package");
+        if (!first)
+            first = block;
+    }
+    return first;
 }
 
-static vm_emit_block_t *_address(
+vm_emit_block_t *link_emit_address(
     vm_emitter_t *app, vm_emit_block_t *function, vm_emit_block_t *target)
 {
     vm_emit_block_t *operand = push_vm_address(app, function, target);
@@ -139,39 +146,42 @@ static vm_emit_block_t *_startup(
         error("out of memory linking ORBIT package");
 
 #define EMIT(...) \
-    _words( \
+    link_emit_words( \
         app, \
         start, \
         (const uint32_t[]){__VA_ARGS__}, \
         sizeof((const uint32_t[]){__VA_ARGS__}) / sizeof(uint32_t))
 
-    EMIT(VM_OPCODE_ALLOCI, size + align - 1, BASE, VM_OPCODE_JERI, BASE, 0);
-    vm_emit_block_t *allocation_failed = _address(app, start, NULL);
-    EMIT(
-        VM_OPCODE_MOVIR,
-        align - 1,
-        TEMP,
-        VM_OPCODE_ADD,
-        BASE,
-        TEMP,
-        BASE,
-        VM_OPCODE_MOVIR,
-        ~(align - 1),
-        TEMP,
-        VM_OPCODE_AND,
-        BASE,
-        TEMP,
-        BASE,
-        VM_OPCODE_MOVRG,
-        BASE,
-        DATA_BASE_REGISTER);
+    vm_emit_block_t *allocation_failed = NULL;
+    if (size) {
+        EMIT(VM_OPCODE_ALLOCI, size + align - 1, BASE, VM_OPCODE_JERI, BASE, 0);
+        allocation_failed = link_emit_address(app, start, NULL);
+        EMIT(
+            VM_OPCODE_MOVIR,
+            align - 1,
+            TEMP,
+            VM_OPCODE_ADD,
+            BASE,
+            TEMP,
+            BASE,
+            VM_OPCODE_MOVIR,
+            ~(align - 1),
+            TEMP,
+            VM_OPCODE_AND,
+            BASE,
+            TEMP,
+            BASE,
+            VM_OPCODE_MOVRG,
+            BASE,
+            DATA_BASE_REGISTER);
+    }
 
     for (data_symbol_t *data = symbols; data; data = data->link_next) {
         if (data->is_literal)
             continue;
         if (data->block) {
             EMIT(VM_OPCODE_MOVIR, data->offset, TEMP, VM_OPCODE_ADD, BASE, TEMP, DEST, VM_OPCODE_MOVIR);
-            _address(app, start, data->block);
+            link_emit_address(app, start, data->block);
             EMIT(VALUE, VM_OPCODE_MOVIR, data->size, SIZE, VM_OPCODE_COPY, DEST, VALUE, SIZE);
         }
         for (uint32_t i = 0; i < data->ref_count; i++) {
@@ -180,7 +190,7 @@ static vm_emit_block_t *_startup(
             EMIT(VM_OPCODE_MOVIR, data->offset + ref->offset, TEMP, VM_OPCODE_ADD, BASE, TEMP, DEST);
             if (target->is_literal) {
                 EMIT(VM_OPCODE_MOVIR);
-                _address(app, start, target->block);
+                link_emit_address(app, start, target->block);
                 EMIT(VALUE, VM_OPCODE_MOVIR, ref->addend, TEMP, VM_OPCODE_ADD, VALUE, TEMP, VALUE);
             } else {
                 EMIT(
@@ -206,13 +216,17 @@ static vm_emit_block_t *_startup(
         }
     }
 
+    if (entry->takes_main_args) {
+        vm_emit_block_t *arguments = emit_main_arguments(app);
+        EMIT(VM_OPCODE_CALL);
+        link_emit_address(app, start, arguments);
+        EMIT(BASE);
+    }
     EMIT(VM_OPCODE_CALL);
-    _address(app, start, entry->block);
+    link_emit_address(app, start, entry->block);
     EMIT(BASE, VM_OPCODE_RET);
-    vm_emit_block_t *exit = push_vm_word(app, start, VM_OPCODE_EXIT);
-    if (!exit)
-        error("out of memory linking ORBIT package");
-    allocation_failed->data.address.address = exit;
+    if (allocation_failed)
+        allocation_failed->data.address.address = EMIT(VM_OPCODE_EXIT);
 #undef EMIT
     return start;
 }
@@ -255,8 +269,8 @@ void link_objects(object_t *objects, vm_emitter_t *app)
     function_t *entry = hashmap_get(&globals, "main");
     if (!entry)
         error("ORBIT package requires a definition of main");
-    if (entry->args)
-        error("%s: ORBIT entry function must take no arguments", entry->object->path);
+    if (entry->args && !entry->takes_main_args)
+        error("%s: ORBIT main must take no arguments or (int argc, char **argv)", entry->object->path);
 
     function_t *tail = entry;
     entry->reachable = true;
@@ -316,10 +330,11 @@ void link_objects(object_t *objects, vm_emitter_t *app)
     }
     for (function_t *fn = entry; fn; fn = fn->link_next)
         _emit_function(app, fn);
-    if (data_size) {
+    if (data_size)
         app->header->data.header.global_registers = DATA_BASE_REGISTER + 1;
+    if (data_size || entry->takes_main_args)
         set_entry_point(app, _startup(app, entry, data.first, (uint32_t) data_size, data_align));
-    } else {
+    else {
         set_entry_point(app, entry->block);
     }
 

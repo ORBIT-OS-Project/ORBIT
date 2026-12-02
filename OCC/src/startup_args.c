@@ -1,0 +1,166 @@
+#include "object.h"
+
+#include <CORE/fs.h>
+
+static const char _arg_prefix[] = "/task/self/args/";
+
+enum {
+    ARG_PREFIX_SIZE = sizeof(_arg_prefix) - 1,
+    MAX_INDEX_DIGITS = 10,
+    WORD_SIZE = sizeof(uint32_t),
+    INFO_SIZE = 24,
+    INFO_RESOURCE_SIZE = 8,
+    INFO_CHILD_COUNT = 16,
+    READ_REQUEST_SIZE = 12,
+    READ_REQUEST_COUNT = 8,
+};
+
+vm_emit_block_t *emit_main_arguments(vm_emitter_t *app)
+{
+    enum {
+        ARGC,
+        ARGV,
+        PATH,
+        PATH_LENGTH,
+        INFO,
+        INFO_LENGTH,
+        REQUEST,
+        REQUEST_LENGTH,
+        ARGUMENT,
+        ARGUMENT_LENGTH,
+        STATUS,
+        CLOSE_STATUS,
+        HANDLE,
+        INDEX,
+        DIVISOR,
+        REMAINING,
+        TEMP,
+        TEN,
+        ASCII_ZERO,
+        ONE,
+        FOUR,
+        ZERO,
+        RIGHTS,
+        OP,
+        EXPECTED,
+        SIZE_HIGH,
+        PATH_STORAGE,
+        INFO_STORAGE = PATH_STORAGE
+            + (ARG_PREFIX_SIZE + MAX_INDEX_DIGITS + WORD_SIZE - 1) / WORD_SIZE,
+        REQUEST_STORAGE = INFO_STORAGE + INFO_SIZE / WORD_SIZE,
+        REGS = REQUEST_STORAGE + READ_REQUEST_SIZE / WORD_SIZE,
+    };
+    vm_emit_block_t *fn = new_vm_function(app, ".args", 0, REGS, 2);
+    vm_emit_block_t *prefix = new_vm_constant(app, _arg_prefix, ARG_PREFIX_SIZE);
+    if (!fn || !prefix)
+        error("out of memory emitting ORBIT argument startup");
+
+#define EMIT(...) \
+    link_emit_words( \
+        app, \
+        fn, \
+        (const uint32_t[]){__VA_ARGS__}, \
+        sizeof((const uint32_t[]){__VA_ARGS__}) / WORD_SIZE)
+#define ADDRESS(target) link_emit_address(app, fn, (target))
+#define FAIL_IF(opcode, reg, immediate) \
+    do { \
+        EMIT((opcode), (reg), (immediate)); \
+        ADDRESS(fail); \
+    } while (0)
+
+    EMIT(VM_OPCODE_JUMP);
+    vm_emit_block_t *body = ADDRESS(NULL);
+    vm_emit_block_t *fail = EMIT(VM_OPCODE_EXIT);
+
+    body->data.address.address = EMIT(VM_OPCODE_MOVIR);
+    ADDRESS(prefix);
+    EMIT(PATH);
+    EMIT(VM_OPCODE_MOVIR, ARG_PREFIX_SIZE - 1, PATH_LENGTH);
+    EMIT(VM_OPCODE_ADDR, INFO_STORAGE, INFO);
+    EMIT(VM_OPCODE_MOVIR, INFO_SIZE, INFO_LENGTH);
+    EMIT(VM_OPCODE_DESCRIBES, PATH, INFO, STATUS);
+    FAIL_IF(VM_OPCODE_JNERI, STATUS, 0);
+
+    EMIT(VM_OPCODE_MOVIR, INFO_CHILD_COUNT, TEMP);
+    EMIT(VM_OPCODE_ORATL, INFO, TEMP, ARGC);
+    FAIL_IF(VM_OPCODE_JNERI, ARGV, 0);
+    FAIL_IF(VM_OPCODE_JGTURI, ARGC, UINT32_MAX / WORD_SIZE - 1);
+
+    EMIT(VM_OPCODE_MOVIR, 1, ONE);
+    EMIT(VM_OPCODE_MOVIR, WORD_SIZE, FOUR);
+    EMIT(VM_OPCODE_ADD, ARGC, ONE, TEMP);
+    EMIT(VM_OPCODE_MUL, TEMP, FOUR, TEMP);
+    EMIT(VM_OPCODE_ALLOCR, TEMP, ARGV);
+    FAIL_IF(VM_OPCODE_JERI, ARGV, 0);
+
+    EMIT(VM_OPCODE_MOVRR, PATH, TEMP);
+    EMIT(VM_OPCODE_ADDR, PATH_STORAGE, PATH);
+    EMIT(VM_OPCODE_MOVIR, ARG_PREFIX_SIZE, PATH_LENGTH);
+    EMIT(VM_OPCODE_COPY, PATH, TEMP, PATH_LENGTH);
+    EMIT(VM_OPCODE_ADDR, REQUEST_STORAGE, REQUEST);
+    EMIT(VM_OPCODE_MOVIR, READ_REQUEST_SIZE, REQUEST_LENGTH);
+    EMIT(VM_OPCODE_MOVIR, CORE_FS_RIGHT_READ, RIGHTS);
+    EMIT(VM_OPCODE_MOVIR, CORE_FS_OP_READ, OP);
+    EMIT(VM_OPCODE_MOVIR, 10, TEN);
+    EMIT(VM_OPCODE_MOVIR, '0', ASCII_ZERO);
+
+    vm_emit_block_t *next_arg = EMIT(VM_OPCODE_JLEURR, ARGC, INDEX);
+    vm_emit_block_t *done = ADDRESS(NULL);
+    EMIT(VM_OPCODE_MOVRR, INDEX, REMAINING);
+    EMIT(VM_OPCODE_MOVIR, ARG_PREFIX_SIZE, PATH_LENGTH);
+    EMIT(VM_OPCODE_MOVRR, ONE, DIVISOR);
+    EMIT(VM_OPCODE_DIVU, INDEX, TEN, TEMP);
+
+    vm_emit_block_t *size_index = EMIT(VM_OPCODE_JLTURR, TEMP, DIVISOR);
+    vm_emit_block_t *print_index = ADDRESS(NULL);
+    EMIT(VM_OPCODE_MUL, DIVISOR, TEN, DIVISOR);
+    EMIT(VM_OPCODE_JUMP);
+    ADDRESS(size_index);
+
+    vm_emit_block_t *digit = EMIT(VM_OPCODE_DIVU, REMAINING, DIVISOR, TEMP);
+    print_index->data.address.address = digit;
+    EMIT(VM_OPCODE_MODU, REMAINING, DIVISOR, REMAINING);
+    EMIT(VM_OPCODE_ADD, TEMP, ASCII_ZERO, TEMP);
+    EMIT(VM_OPCODE_OWATB, PATH, PATH_LENGTH, TEMP);
+    EMIT(VM_OPCODE_INC, PATH_LENGTH);
+    EMIT(VM_OPCODE_DIVU, DIVISOR, TEN, DIVISOR);
+    EMIT(VM_OPCODE_JNERI, DIVISOR, 0);
+    ADDRESS(digit);
+
+    EMIT(VM_OPCODE_MOVIR, INFO_SIZE, INFO_LENGTH);
+    EMIT(VM_OPCODE_DESCRIBES, PATH, INFO, STATUS);
+    FAIL_IF(VM_OPCODE_JNERI, STATUS, 0);
+    EMIT(VM_OPCODE_MOVIR, INFO_RESOURCE_SIZE, TEMP);
+    EMIT(VM_OPCODE_ORATL, INFO, TEMP, EXPECTED);
+    FAIL_IF(VM_OPCODE_JNERI, SIZE_HIGH, 0);
+    FAIL_IF(VM_OPCODE_JERI, EXPECTED, UINT32_MAX);
+    EMIT(VM_OPCODE_ADD, EXPECTED, ONE, TEMP);
+    EMIT(VM_OPCODE_ALLOCR, TEMP, ARGUMENT);
+    FAIL_IF(VM_OPCODE_JERI, ARGUMENT, 0);
+
+    EMIT(VM_OPCODE_OPENS, PATH, RIGHTS, HANDLE, STATUS);
+    FAIL_IF(VM_OPCODE_JNERI, STATUS, 0);
+    EMIT(VM_OPCODE_MOVIR, READ_REQUEST_COUNT, TEMP);
+    EMIT(VM_OPCODE_OWAT, REQUEST, TEMP, EXPECTED);
+    EMIT(VM_OPCODE_MOVRR, EXPECTED, ARGUMENT_LENGTH);
+    EMIT(VM_OPCODE_CONTROLS, HANDLE, OP, REQUEST, ARGUMENT, STATUS);
+    EMIT(VM_OPCODE_CLOSES, HANDLE, CLOSE_STATUS);
+    FAIL_IF(VM_OPCODE_JNERI, STATUS, 0);
+    FAIL_IF(VM_OPCODE_JNERI, CLOSE_STATUS, 0);
+    EMIT(VM_OPCODE_JNERR, ARGUMENT_LENGTH, EXPECTED);
+    ADDRESS(fail);
+
+    EMIT(VM_OPCODE_OWATB, ARGUMENT, EXPECTED, ZERO);
+    EMIT(VM_OPCODE_MUL, INDEX, FOUR, TEMP);
+    EMIT(VM_OPCODE_OWAT, ARGV, TEMP, ARGUMENT);
+    EMIT(VM_OPCODE_INC, INDEX);
+    EMIT(VM_OPCODE_JUMP);
+    ADDRESS(next_arg);
+
+    done->data.address.address = EMIT(VM_OPCODE_RET);
+
+#undef FAIL_IF
+#undef ADDRESS
+#undef EMIT
+    return fn;
+}

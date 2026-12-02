@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include <CORE/tasks.h>
 #include <errno.h>
 #include <sys/wait.h>
 
@@ -53,11 +54,20 @@ static int _run_occ(char *args[], bool capture_diagnostics, char **output, size_
     return WEXITSTATUS(status);
 }
 
-static void _check_package(const char *source, const char *program, size_t size, uint32_t expected)
+static void _check_package_with_args(
+    const char *source,
+    const char *program,
+    size_t size,
+    uint32_t expected,
+    const core_task_arg_t *args,
+    uint32_t count)
 {
     assert(size <= UINT32_MAX);
     vm_task_t task;
-    _run((const uint32_t *) program, (uint32_t) size, &task);
+    _init_task((const uint32_t *) program, (uint32_t) size, &task);
+    if (args)
+        assert(core_task_set_args(&task, args, count) == CORE_OK);
+    vm_run(&task);
     assert(task.current_instruction < task.program_size);
     uint32_t opcode = task.program[task.current_instruction / sizeof(uint32_t)];
     uint32_t result = task.locals[0];
@@ -74,6 +84,11 @@ static void _check_package(const char *source, const char *program, size_t size,
             result,
             opcode);
     assert(opcode == VM_OPCODE_RET && result == expected);
+}
+
+static void _check_package(const char *source, const char *program, size_t size, uint32_t expected)
+{
+    _check_package_with_args(source, program, size, expected, NULL, 0);
 }
 
 static void _check_return(char *source, uint32_t expected)
@@ -463,4 +478,45 @@ TEST("Link read-only literals without writable globals")
     memcpy(&header, program, sizeof(header));
     assert(header.global_regs == 0);
     free(program);
+}
+
+TEST("Read main arguments from task resources")
+{
+    const char *source = DRIVER_DIR "main_args.c";
+    char *args[] = {NULL, "-o", "-", DRIVER_DIR "main_args.c", NULL};
+    char *program;
+    size_t size;
+    assert(_run_occ(args, false, &program, &size) == 0);
+    _check_package(source, program, size, 0);
+
+    core_task_arg_t supplied[101];
+    char long_arg[1025];
+    memset(long_arg, 'x', sizeof(long_arg));
+    long_arg[0] = 'L';
+    long_arg[sizeof(long_arg) - 1] = 'Z';
+    for (size_t i = 0; i < sizeof(supplied) / sizeof(*supplied); i++)
+        supplied[i] = (core_task_arg_t){.bytes = "x", .size = 1};
+    supplied[0] = (core_task_arg_t){.bytes = "program", .size = sizeof("program") - 1};
+    supplied[1] = (core_task_arg_t){.bytes = "a space", .size = sizeof("a space") - 1};
+    supplied[2] = (core_task_arg_t){.bytes = "", .size = 0};
+    supplied[9] = (core_task_arg_t){.bytes = "9", .size = 1};
+    supplied[10] = (core_task_arg_t){.bytes = "A", .size = 1};
+    supplied[99] = (core_task_arg_t){.bytes = "B", .size = 1};
+    supplied[100] = (core_task_arg_t){.bytes = long_arg, .size = sizeof(long_arg)};
+    _check_package_with_args(source, program, size, 0, supplied, 101);
+    _check_package_with_args(source, program, size, 0, supplied, 0);
+    free(program);
+
+    char *plain[] = {NULL, "-o", "-", "-DPLAIN_MAIN", DRIVER_DIR "main_args.c", NULL};
+    assert(_run_occ(plain, false, &program, &size) == 0);
+    _check_package_with_args(source, program, size, 0, supplied, 101);
+    free(program);
+}
+
+TEST("Reject incompatible main parameter types")
+{
+    _expect_occ_output(
+        (char *[]){NULL, "-o", "-", DRIVER_DIR "bad_main_args.c", NULL},
+        1,
+        "ORBIT main must take no arguments or (int argc, char **argv)");
 }

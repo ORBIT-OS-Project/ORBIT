@@ -1,6 +1,6 @@
 #include "object.h"
 
-enum { OBJECT_MAGIC = 0x4f43434f, OBJECT_VERSION = 2 };
+enum { OBJECT_MAGIC = 0x4f43434f, OBJECT_VERSION = 3 };
 
 typedef struct
 {
@@ -83,6 +83,7 @@ void write_object(object_t *object, FILE *out)
         _write_word(out, fn->args);
         _write_word(out, fn->regs);
         _write_word(out, fn->returns);
+        _write_word(out, fn->takes_main_args);
         _write_word(out, fn->code_count);
         _write_word(out, fn->call_count);
         _write_word(out, fn->ref_count);
@@ -287,7 +288,7 @@ object_t *read_object(const char *data, size_t size, const char *path)
     if (_read_word(&reader) != OBJECT_MAGIC)
         _invalid(&reader);
     uint32_t version = _read_word(&reader);
-    if (version != 1 && version != OBJECT_VERSION)
+    if (version < 1 || version > OBJECT_VERSION)
         error("%s: unsupported ORBIT object version", path);
     uint32_t count = _read_word(&reader);
     uint32_t data_count = version == 1 ? 0 : _read_word(&reader);
@@ -307,10 +308,12 @@ object_t *read_object(const char *data, size_t size, const char *path)
         fn->args = _read_word(&reader);
         fn->regs = _read_word(&reader);
         fn->returns = _read_word(&reader);
+        fn->takes_main_args = version >= 3 && _read_binding(&reader);
         fn->code_count = _read_word(&reader);
         fn->call_count = _read_word(&reader);
         fn->ref_count = version == 1 ? 0 : _read_word(&reader);
-        if (fn->args > fn->regs || fn->returns > fn->regs || !fn->code_count
+        if ((fn->takes_main_args && (fn->args != 2 || fn->is_local || strcmp(fn->name, "main")))
+            || fn->args > fn->regs || fn->returns > fn->regs || !fn->code_count
             || fn->code_count > UINT32_MAX / sizeof(uint32_t)
             || fn->code_count > reader.size / sizeof(uint32_t)
             || fn->call_count > fn->code_count / 3)

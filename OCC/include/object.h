@@ -39,6 +39,7 @@ struct _function
     uint32_t regs;
     uint32_t returns;
     bool is_local;
+    bool takes_main_args;
 
     uint32_t *code;
     uint32_t code_count;
@@ -88,5 +89,10 @@ void write_object(object_t *object, FILE *out);
 object_t *read_object(const char *data, size_t size, const char *path);
 const char *object_operands(uint32_t opcode);
 void link_objects(object_t *objects, vm_emitter_t *app);
+vm_emit_block_t *emit_main_arguments(vm_emitter_t *app);
+vm_emit_block_t *link_emit_words(
+    vm_emitter_t *app, vm_emit_block_t *function, const uint32_t *words, size_t count);
+vm_emit_block_t *link_emit_address(
+    vm_emitter_t *app, vm_emit_block_t *function, vm_emit_block_t *target);
 
 #endif

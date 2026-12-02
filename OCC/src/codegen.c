@@ -621,6 +621,16 @@ static void _stmt(codegen_t *gen, node_t *node)
     }
 }
 
+static bool _main_parameters(obj_t *params)
+{
+    if (!params->next || params->next->next || params->ty->kind != TYPE_INT
+        || params->ty->is_unsigned)
+        return false;
+    type_t *argv = params->next->ty;
+    return argv->kind == TYPE_PTR && argv->base->kind == TYPE_PTR
+           && argv->base->base->kind == TYPE_CHAR && !argv->base->base->is_unsigned;
+}
+
 static void _function(obj_t *fn, function_t *function)
 {
     type_t *result = fn->ty->return_ty;
@@ -637,6 +647,11 @@ static void _function(obj_t *fn, function_t *function)
     }
 
     bool is_main = !fn->is_static && !strcmp(fn->name, "main");
+    if (is_main && fn->params) {
+        if (!_main_parameters(fn->params))
+            error_tok(fn->ty->name, "ORBIT main must take no arguments or (int argc, char **argv)");
+        function->takes_main_args = true;
+    }
 
     int return_words = result->kind == TYPE_VOID ? 0 : _words(result);
     int next_reg = MAX(args, return_words);
