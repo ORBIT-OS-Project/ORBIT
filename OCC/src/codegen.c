@@ -189,10 +189,28 @@ static void _cast_integer(codegen_t *gen, type_t *from, type_t *to, int dst)
     }
 }
 
-static void _require_local(node_t *node)
+static void _global_address(codegen_t *gen, node_t *node, int dst)
 {
-    if (!node->var->is_local)
-        error_tok(node->tok, "global objects are unsupported in ORBIT code generation");
+    obj_t *var = node->var;
+    if (var->is_tls || var->is_function)
+        error_tok(node->tok, "unsupported ORBIT address: %s", var->name);
+
+    function_t *fn = gen->function;
+    if (fn->ref_count == fn->ref_capacity)
+        fn->refs = object_grow(fn->refs, &fn->ref_capacity, sizeof(*fn->refs));
+    fn->refs[fn->ref_count++] = (data_ref_t){
+        .name = var->name,
+        .offset = fn->code_count + 1,
+        .is_local = var->is_static,
+        .is_literal = var->is_string_literal,
+    };
+    _imm(gen, 0, dst);
+    if (!var->is_string_literal) {
+        int base = dst + 1;
+        _reserve(gen, base);
+        _unary(gen, VM_OPCODE_MOVGR, DATA_BASE_REGISTER, base);
+        _binary(gen, VM_OPCODE_ADD, base, dst, dst);
+    }
 }
 
 static void _address(codegen_t *gen, node_t *node, int dst)
@@ -200,8 +218,10 @@ static void _address(codegen_t *gen, node_t *node, int dst)
     _reserve(gen, dst);
     switch (node->kind) {
     case NODE_VAR:
-        _require_local(node);
-        _unary(gen, VM_OPCODE_ADDR, node->var->offset, dst);
+        if (node->var->is_local)
+            _unary(gen, VM_OPCODE_ADDR, node->var->offset, dst);
+        else
+            _global_address(gen, node, dst);
         return;
     case NODE_DEREF:
         _expr(gen, node->lhs, dst);
@@ -423,9 +443,10 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
         _constant(gen, node->val, dst, words);
         return;
     case NODE_VAR:
-        _require_local(node);
-        if (node->ty->kind == TYPE_ARRAY) {
+        if (node->ty->kind == TYPE_ARRAY || !node->var->is_local) {
             _address(gen, node, dst);
+            if (node->ty->kind != TYPE_ARRAY)
+                _load(gen, node->ty, dst);
         } else {
             _move(gen, node->var->offset, dst, words);
             if (node->ty->size < WORD_BYTES)
@@ -445,8 +466,7 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
         return;
     case NODE_ASSIGN:
         _expr(gen, node->rhs, dst);
-        if (node->lhs->kind == NODE_VAR) {
-            _require_local(node->lhs);
+        if (node->lhs->kind == NODE_VAR && node->lhs->var->is_local) {
             _move(gen, dst, node->lhs->var->offset, words);
         } else {
             int addr = dst + words;
@@ -661,8 +681,54 @@ static void _function(obj_t *fn, function_t *function)
     function->returns = return_words;
 }
 
+static void _data_symbols(obj_t *prog, object_t *object)
+{
+    hash_map_t symbols = {};
+    for (obj_t *var = prog; var; var = var->next)
+        hashmap_put(&symbols, var->name, var);
+
+    data_symbol_t **next = &object->data;
+    for (obj_t *var = prog; var; var = var->next) {
+        if (var->is_function || !var->is_definition || var->is_tls)
+            continue;
+        if (var->ty->size < 0)
+            error("incomplete ORBIT data definition: %s", var->name);
+
+        data_symbol_t *data = calloc(1, sizeof(*data));
+        if (!data)
+            error("out of memory generating ORBIT data");
+        data->object = object;
+        data->name = var->name;
+        data->size = var->ty->size;
+        data->align = var->align;
+        data->is_local = var->is_static;
+        data->is_literal = var->is_string_literal;
+        data->init = var->init_data;
+        size_t capacity = 0;
+        for (relocation_t *rel = var->rel; rel; rel = rel->next) {
+            char *name = *rel->label;
+            if (!name)
+                error("unsupported initializer relocation in %s", var->name);
+            obj_t *target = hashmap_get(&symbols, name);
+            if (data->ref_count == capacity)
+                data->refs = object_grow(data->refs, &capacity, sizeof(*data->refs));
+            data->refs[data->ref_count++] = (data_ref_t){
+                .name = name,
+                .offset = rel->offset,
+                .addend = (uint32_t) rel->addend,
+                .width = rel->width,
+                .is_local = target && target->is_static,
+            };
+        }
+        *next = data;
+        next = &data->next;
+    }
+    free(symbols.buckets);
+}
+
 void codegen(obj_t *prog, object_t *object)
 {
+    _data_symbols(prog, object);
     function_t **next = &object->functions;
     for (obj_t *fn = prog; fn; fn = fn->next) {
         if (!fn->is_function || !fn->is_definition || !fn->is_live)

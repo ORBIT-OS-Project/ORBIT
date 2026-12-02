@@ -1,6 +1,6 @@
 #include "object.h"
 
-enum { OBJECT_MAGIC = 0x4f43434f, OBJECT_VERSION = 1 };
+enum { OBJECT_MAGIC = 0x4f43434f, OBJECT_VERSION = 2 };
 
 typedef struct
 {
@@ -52,14 +52,31 @@ static void _write_name(FILE *out, const char *name)
     _write(out, name, size);
 }
 
+static void _write_refs(FILE *out, data_ref_t *refs, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        data_ref_t *ref = &refs[i];
+        _write_name(out, ref->name);
+        _write_word(out, ref->offset);
+        _write_word(out, ref->addend);
+        _write_word(out, ref->width);
+        _write_word(out, ref->is_local);
+        _write_word(out, ref->is_literal);
+    }
+}
+
 void write_object(object_t *object, FILE *out)
 {
     uint32_t count = 0;
     for (function_t *fn = object->functions; fn; fn = fn->next)
         count++;
+    uint32_t data_count = 0;
+    for (data_symbol_t *data = object->data; data; data = data->next)
+        data_count++;
     _write_word(out, OBJECT_MAGIC);
     _write_word(out, OBJECT_VERSION);
     _write_word(out, count);
+    _write_word(out, data_count);
     for (function_t *fn = object->functions; fn; fn = fn->next) {
         _write_name(out, fn->name);
         _write_word(out, fn->is_local);
@@ -68,6 +85,7 @@ void write_object(object_t *object, FILE *out)
         _write_word(out, fn->returns);
         _write_word(out, fn->code_count);
         _write_word(out, fn->call_count);
+        _write_word(out, fn->ref_count);
         for (uint32_t i = 0; i < fn->code_count; i++)
             _write_word(out, fn->code[i]);
         for (uint32_t i = 0; i < fn->call_count; i++) {
@@ -77,6 +95,19 @@ void write_object(object_t *object, FILE *out)
             _write_word(out, call->args);
             _write_word(out, call->returns);
         }
+        _write_refs(out, fn->refs, fn->ref_count);
+    }
+    for (data_symbol_t *data = object->data; data; data = data->next) {
+        _write_name(out, data->name);
+        _write_word(out, data->size);
+        _write_word(out, data->align);
+        _write_word(out, data->is_local);
+        _write_word(out, data->is_literal);
+        _write_word(out, data->init != NULL);
+        _write_word(out, data->ref_count);
+        if (data->init)
+            _write(out, data->init, data->size);
+        _write_refs(out, data->refs, data->ref_count);
     }
 }
 
@@ -122,13 +153,75 @@ static bool _read_binding(object_reader_t *reader)
     return binding;
 }
 
+static data_ref_t *_read_refs(object_reader_t *reader, uint32_t count)
+{
+    if (!count)
+        return NULL;
+    if (count > reader->size / (6 * sizeof(uint32_t) + 1))
+        _invalid(reader);
+    data_ref_t *refs = calloc(count, sizeof(*refs));
+    if (!refs)
+        error("out of memory reading ORBIT object");
+    for (uint32_t i = 0; i < count; i++) {
+        refs[i].name = _read_name(reader);
+        refs[i].offset = _read_word(reader);
+        refs[i].addend = _read_word(reader);
+        refs[i].width = _read_word(reader);
+        refs[i].is_local = _read_binding(reader);
+        refs[i].is_literal = _read_binding(reader);
+    }
+    return refs;
+}
+
+static void _read_data(object_reader_t *reader, object_t *object, uint32_t count)
+{
+    data_symbol_t **next = &object->data;
+    for (uint32_t i = 0; i < count; i++) {
+        data_symbol_t *data = calloc(1, sizeof(*data));
+        if (!data)
+            error("out of memory reading ORBIT object");
+        data->object = object;
+        data->name = _read_name(reader);
+        data->size = _read_word(reader);
+        data->align = _read_word(reader);
+        data->is_local = _read_binding(reader);
+        data->is_literal = _read_binding(reader);
+        bool has_init = _read_binding(reader);
+        data->ref_count = _read_word(reader);
+        if (!data->align || (data->align & (data->align - 1))
+            || (data->is_literal
+                && (!data->is_local || !has_init || data->ref_count
+                    || data->align > sizeof(uint32_t))))
+            _invalid(reader);
+        if (has_init) {
+            const unsigned char *bytes = _take(reader, data->size);
+            char *init = malloc(data->size ? data->size : 1);
+            if (!init)
+                error("out of memory reading ORBIT object");
+            memcpy(init, bytes, data->size);
+            data->init = init;
+        }
+        if (data->ref_count && !has_init)
+            _invalid(reader);
+        data->refs = _read_refs(reader, data->ref_count);
+        for (uint32_t j = 0; j < data->ref_count; j++) {
+            data_ref_t *ref = &data->refs[j];
+            if ((ref->width != 4 && ref->width != 8) || ref->offset > data->size
+                || ref->width > data->size - ref->offset)
+                _invalid(reader);
+        }
+        *next = data;
+        next = &data->next;
+    }
+}
+
 static void _validate_code(object_reader_t *reader, function_t *fn)
 {
     unsigned char *starts = calloc(fn->code_count, 1);
     if (!starts)
         error("out of memory validating ORBIT object");
 
-    uint32_t at = 0, calls = 0, last = 0;
+    uint32_t at = 0, calls = 0, refs = 0, last = 0;
     while (at < fn->code_count) {
         starts[at] = 1;
         last = fn->code[at++];
@@ -140,6 +233,12 @@ static void _validate_code(object_reader_t *reader, function_t *fn)
             if (width > fn->code_count - at)
                 _invalid(reader);
             uint32_t value = fn->code[at];
+            if (refs < fn->ref_count && fn->refs[refs].offset == at) {
+                data_ref_t *ref = &fn->refs[refs++];
+                if (last != VM_OPCODE_MOVIR || *operands != 'i' || ref->width || ref->addend
+                    || (ref->is_literal && !ref->is_local))
+                    _invalid(reader);
+            }
             switch (*operands) {
             case 'a':
                 if (value >= fn->code_count)
@@ -160,12 +259,14 @@ static void _validate_code(object_reader_t *reader, function_t *fn)
                 break;
             case 'g':
             case 'G':
-                _invalid(reader);
+                if (last != VM_OPCODE_MOVGR || value != DATA_BASE_REGISTER)
+                    _invalid(reader);
+                break;
             }
             at += width;
         }
     }
-    if (calls != fn->call_count
+    if (calls != fn->call_count || refs != fn->ref_count
         || (last != VM_OPCODE_RET && last != VM_OPCODE_EXIT && last != VM_OPCODE_JUMP
             && last != VM_OPCODE_JUMPR))
         _invalid(reader);
@@ -185,9 +286,11 @@ object_t *read_object(const char *data, size_t size, const char *path)
     object_reader_t reader = {.data = (const unsigned char *) data, .size = size, .path = path};
     if (_read_word(&reader) != OBJECT_MAGIC)
         _invalid(&reader);
-    if (_read_word(&reader) != OBJECT_VERSION)
+    uint32_t version = _read_word(&reader);
+    if (version != 1 && version != OBJECT_VERSION)
         error("%s: unsupported ORBIT object version", path);
     uint32_t count = _read_word(&reader);
+    uint32_t data_count = version == 1 ? 0 : _read_word(&reader);
 
     object_t *object = calloc(1, sizeof(*object));
     if (!object)
@@ -206,6 +309,7 @@ object_t *read_object(const char *data, size_t size, const char *path)
         fn->returns = _read_word(&reader);
         fn->code_count = _read_word(&reader);
         fn->call_count = _read_word(&reader);
+        fn->ref_count = version == 1 ? 0 : _read_word(&reader);
         if (fn->args > fn->regs || fn->returns > fn->regs || !fn->code_count
             || fn->code_count > UINT32_MAX / sizeof(uint32_t)
             || fn->code_count > reader.size / sizeof(uint32_t)
@@ -232,10 +336,12 @@ object_t *read_object(const char *data, size_t size, const char *path)
             call->args = _read_word(&reader);
             call->returns = _read_word(&reader);
         }
+        fn->refs = _read_refs(&reader, fn->ref_count);
         _validate_code(&reader, fn);
         *next = fn;
         next = &fn->next;
     }
+    _read_data(&reader, object, data_count);
     if (reader.size)
         _invalid(&reader);
     return object;

@@ -132,6 +132,7 @@ struct _obj
 
     bool is_tentative;
     bool is_tls;
+    bool is_string_literal;
     char *init_data;
     relocation_t *rel;
 
@@ -153,6 +154,7 @@ struct _relocation
 {
     relocation_t *next;
     int offset;
+    int width;
     char **label;
     long addend;
 };

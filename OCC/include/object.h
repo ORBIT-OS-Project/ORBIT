@@ -5,6 +5,20 @@
 
 typedef struct _object object_t;
 typedef struct _function function_t;
+typedef struct _data_symbol data_symbol_t;
+
+enum { DATA_BASE_REGISTER = 0 };
+
+typedef struct
+{
+    char *name;
+    uint32_t offset;
+    uint32_t addend;
+    uint32_t width;
+    bool is_local;
+    bool is_literal;
+    data_symbol_t *target;
+} data_ref_t;
 
 typedef struct
 {
@@ -32,8 +46,29 @@ struct _function
     call_ref_t *calls;
     uint32_t call_count;
     size_t call_capacity;
+    data_ref_t *refs;
+    uint32_t ref_count;
+    size_t ref_capacity;
 
     bool reachable;
+    vm_emit_block_t *block;
+};
+
+struct _data_symbol
+{
+    data_symbol_t *next;
+    data_symbol_t *link_next;
+    object_t *object;
+    char *name;
+    uint32_t size;
+    uint32_t align;
+    uint32_t offset;
+    bool is_local;
+    bool is_literal;
+    bool reachable;
+    const char *init;
+    data_ref_t *refs;
+    uint32_t ref_count;
     vm_emit_block_t *block;
 };
 
@@ -42,6 +77,8 @@ struct _object
     object_t *next;
     function_t *functions;
     hash_map_t locals;
+    data_symbol_t *data;
+    hash_map_t local_data;
     const char *path;
 };
 

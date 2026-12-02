@@ -326,6 +326,7 @@ static obj_t *_new_string_literal(char *p, type_t *ty)
 {
     obj_t *var = _new_anon_gvar(ty);
     var->init_data = p;
+    var->is_string_literal = true;
     return var;
 }
 
@@ -1304,31 +1305,20 @@ static node_t *_lvar_initializer(token_t **rest, token_t *tok, obj_t *var)
     return _new_binary(NODE_COMMA, lhs, rhs, tok);
 }
 
-static uint64_t _read_buf(char *buf, int sz)
+static uint64_t _read_buf(char *buf, int size)
 {
-    if (sz == 1)
-        return *buf;
-    if (sz == 2)
-        return *(uint16_t *) buf;
-    if (sz == 4)
-        return *(uint32_t *) buf;
-    if (sz == 8)
-        return *(uint64_t *) buf;
-    UNREACHABLE();
+    uint64_t value = 0;
+    for (int i = 0; i < size; i++)
+        value |= (uint64_t) (unsigned char) buf[i] << (8 * i);
+    return value;
 }
 
-static void _write_buf(char *buf, uint64_t val, int sz)
+static void _write_buf(char *buf, uint64_t value, int size)
 {
-    if (sz == 1)
-        *buf = val;
-    else if (sz == 2)
-        *(uint16_t *) buf = val;
-    else if (sz == 4)
-        *(uint32_t *) buf = val;
-    else if (sz == 8)
-        *(uint64_t *) buf = val;
-    else
+    if (size != 1 && size != 2 && size != 4 && size != 8)
         UNREACHABLE();
+    for (int i = 0; i < size; i++)
+        buf[i] = (unsigned char) (value >> (8 * i));
 }
 
 static relocation_t *_write_gvar_data(
@@ -1372,12 +1362,18 @@ static relocation_t *_write_gvar_data(
         return cur;
 
     if (ty->kind == TYPE_FLOAT) {
-        *(float *) (buf + offset) = _eval_double(init->expr);
+        float number = _eval_double(init->expr);
+        uint32_t bits;
+        memcpy(&bits, &number, sizeof(bits));
+        _write_buf(buf + offset, bits, ty->size);
         return cur;
     }
 
     if (ty->kind == TYPE_DOUBLE) {
-        *(double *) (buf + offset) = _eval_double(init->expr);
+        double number = _eval_double(init->expr);
+        uint64_t bits;
+        memcpy(&bits, &number, sizeof(bits));
+        _write_buf(buf + offset, bits, ty->size);
         return cur;
     }
 
@@ -1391,6 +1387,7 @@ static relocation_t *_write_gvar_data(
 
     relocation_t *rel = calloc(1, sizeof(relocation_t));
     rel->offset = offset;
+    rel->width = ty->size;
     rel->label = label;
     rel->addend = val;
     cur->next = rel;
@@ -3138,26 +3135,28 @@ static bool _is_function(token_t *tok)
 
 static void _scan_globals(void)
 {
-    obj_t head;
-    obj_t *cur = &head;
-
+    hash_map_t definitions = {};
     for (obj_t *var = _globals; var; var = var->next) {
-        if (!var->is_tentative) {
-            cur = cur->next = var;
+        if (var->is_function || !var->is_definition)
             continue;
-        }
-
-        obj_t *var2 = _globals;
-        for (; var2; var2 = var2->next)
-            if (var != var2 && var2->is_definition && !strcmp(var->name, var2->name))
-                break;
-
-        if (!var2)
-            cur = cur->next = var;
+        obj_t *existing = hashmap_get(&definitions, var->name);
+        if (!existing || !var->is_tentative
+            || (existing->is_tentative && existing->ty->size < 0 && var->ty->size >= 0))
+            hashmap_put(&definitions, var->name, var);
     }
 
+    obj_t head;
+    obj_t *cur = &head;
+    for (obj_t *var = _globals; var; var = var->next) {
+        if (var->is_tentative && hashmap_get(&definitions, var->name) != var)
+            continue;
+        if (var->is_tentative && var->ty->kind == TYPE_ARRAY && var->ty->size < 0)
+            var->ty = array_of(var->ty->base, 1);
+        cur = cur->next = var;
+    }
     cur->next = NULL;
     _globals = head.next;
+    free(definitions.buckets);
 }
 
 static void _declare_builtin_functions(void)

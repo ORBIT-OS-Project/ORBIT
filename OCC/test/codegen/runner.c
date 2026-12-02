@@ -349,7 +349,7 @@ TEST("Diagnose an undefined function before writing bytecode")
 #define LINK_MAIN LINK_DIR "main.c"
 #define LINK_HELPER LINK_DIR "helper.c"
 
-static bool _has_constant(const char *program, const char *name)
+static bool _has_constant(const char *program, const char *value, size_t length)
 {
     vm_header_t header;
     memcpy(&header, program, sizeof(header));
@@ -361,7 +361,7 @@ static bool _has_constant(const char *program, const char *name)
         remaining -= sizeof(size);
         constant += sizeof(size);
         assert(size <= remaining);
-        if (strlen(name) == size && !memcmp(constant, name, size))
+        if (length == size && !memcmp(constant, value, size))
             return true;
         remaining -= size;
         constant += size;
@@ -375,11 +375,11 @@ static void _check_linked_code(char *args[])
     size_t size;
     assert(_run_occ(args, false, &program, &size) == 0);
     _check_package("linked package", program, size, 42);
-    assert(_has_constant(program, "bounce"));
-    assert(_has_constant(program, "back"));
-    assert(!_has_constant(program, "unused_export"));
-    assert(!_has_constant(program, "_unused_helper"));
-    assert(!_has_constant(program, "missing"));
+    assert(_has_constant(program, "bounce", sizeof("bounce") - 1));
+    assert(_has_constant(program, "back", sizeof("back") - 1));
+    assert(!_has_constant(program, "unused_export", sizeof("unused_export") - 1));
+    assert(!_has_constant(program, "_unused_helper", sizeof("_unused_helper") - 1));
+    assert(!_has_constant(program, "missing", sizeof("missing") - 1));
     free(program);
 }
 
@@ -435,4 +435,32 @@ TEST("Reject incompatible cross-file calls")
         (char *[]){NULL, "-o", "-", LINK_MAIN, LINK_DIR "mismatch.c", NULL},
         1,
         "incompatible call to bounce");
+}
+
+TEST("Link writable data and initializer relocations across translation units")
+{
+    char *args[] = {NULL, "-o", "-", LINK_DIR "data_main.c", LINK_DIR "data.c", NULL};
+    char *program;
+    size_t size;
+    assert(_run_occ(args, false, &program, &size) == 0);
+    _check_package("linked data", program, size, 0);
+    assert(_has_constant(program, "kept ORBIT literal", sizeof("kept ORBIT literal")));
+    assert(!_has_constant(
+        program, "unreachable initialized data", sizeof("unreachable initialized data")));
+    assert(
+        !_has_constant(program, "unreachable string literal", sizeof("unreachable string literal")));
+    free(program);
+}
+
+TEST("Link read-only literals without writable globals")
+{
+    char *args[] = {NULL, "-o", "-", LINK_DIR "literals.c", NULL};
+    char *program;
+    size_t size;
+    assert(_run_occ(args, false, &program, &size) == 0);
+    _check_package("linked literals", program, size, 0);
+    vm_header_t header;
+    memcpy(&header, program, sizeof(header));
+    assert(header.global_regs == 0);
+    free(program);
 }
