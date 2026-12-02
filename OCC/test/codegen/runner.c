@@ -1,34 +1,150 @@
-#include <stdio.h>
+#define _POSIX_C_SOURCE 200809L
 
+#include <errno.h>
+#include <oasm.h>
+#include <sys/wait.h>
+
+#include "libtest.h"
 #include "utils.h"
 
-int main(int argc, char **argv)
+static int _run_occ(const char *source, bool capture_diagnostics, char **output)
 {
-    assert(argc == 2);
-    FILE *file = fopen(argv[1], "rb");
-    assert(file);
-    assert(fseek(file, 0, SEEK_END) == 0);
-    long size = ftell(file);
-    assert(size > 0 && (uint64_t) size <= UINT32_MAX);
-    rewind(file);
+    char *occ = getenv("OCC_TEST_BIN");
+    assert(occ);
 
-    uint32_t *program = malloc((size_t) size);
+    int fds[2];
+    assert(pipe(fds) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        close(fds[0]);
+        if (dup2(fds[1], STDOUT_FILENO) == -1
+            || (capture_diagnostics && dup2(fds[1], STDERR_FILENO) == -1))
+            _exit(127);
+        close(fds[1]);
+        if (source)
+            execl(occ, occ, "-S", "-o", "-", source, (char *) NULL);
+        else
+            execl(occ, occ, "-hashmap-test", (char *) NULL);
+        perror(occ);
+        _exit(127);
+    }
+    close(fds[1]);
+
+    FILE *stream = fdopen(fds[0], "r");
+    assert(stream);
+    *output = NULL;
+    size_t capacity = 0;
+    ssize_t length = getdelim(output, &capacity, '\0', stream);
+    bool read_failed = ferror(stream);
+    assert(fclose(stream) == 0);
+
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    assert(waited == child && WIFEXITED(status));
+    assert(!read_failed);
+    if (length == -1) {
+        free(*output);
+        *output = strdup("");
+        assert(*output);
+    }
+    return WEXITSTATUS(status);
+}
+
+static void _check_oasm(const char *source, oasm_status_t status)
+{
+    if (status.status != OASM_OK)
+        fprintf(stderr, "%s:%zu:%zu: %s\n", source, status.line, status.column, status.message);
+    assert(status.status == OASM_OK);
+}
+
+static void _check_return(const char *source, uint32_t expected)
+{
+    char *assembly;
+    assert(_run_occ(source, false, &assembly) == 0);
+
+    oasm_context_t context = oasm_context_init_from_string(assembly);
+    _check_oasm(source, oasm_parse(&context));
+    vm_emitter_t app;
+    _check_oasm(source, assembler_build(&context, &app));
+
+    size_t capacity = 4096;
+    unsigned char *program = malloc(capacity);
     assert(program);
-    assert(fread(program, 1, (size_t) size, file) == (size_t) size);
-    assert(fclose(file) == 0);
+    while (!app.is_done) {
+        size_t offset = app.offset;
+        if (offset == capacity) {
+            assert(capacity <= UINT32_MAX / 2);
+            capacity *= 2;
+            unsigned char *larger = realloc(program, capacity);
+            assert(larger);
+            program = larger;
+        }
+        size_t written;
+        assert(emit_vm_bytecode(&app, program + offset, capacity - offset, &written));
+        assert(written > 0);
+    }
+
+    size_t size = app.offset;
+    free_vm_emitter(&app);
+    oasm_context_deinit(&context);
+    free(assembly);
 
     vm_task_t task;
-    _run(program, (uint32_t) size, &task);
+    _run((const uint32_t *) program, (uint32_t) size, &task);
+    free(program);
+    assert(task.current_instruction < task.program_size);
     uint32_t opcode = task.program[task.current_instruction / sizeof(uint32_t)];
     uint32_t result = task.locals[0];
     _destroy(&task);
-    free(program);
 
-    if (opcode != VM_OPCODE_RET || result != 42) {
+    if (opcode != VM_OPCODE_RET || result != expected)
         fprintf(
-            stderr, "%s: expected return value 42, got %u at opcode 0x%x\n", argv[1], result, opcode);
-        return 1;
-    }
-    printf("PASS: ORBIT VM ran %s and returned %u\n", argv[1], result);
-    return 0;
+            stderr,
+            "%s: expected return value %u, got %u at opcode 0x%x\n",
+            source,
+            expected,
+            result,
+            opcode);
+    assert(opcode == VM_OPCODE_RET && result == expected);
+}
+
+TEST("Integer arithmetic and control flow")
+{
+    _check_return("test/codegen/control.c", 42);
+}
+
+TEST("Direct calls, recursion, and 64-bit integers")
+{
+    _check_return("test/codegen/calls.c", 42);
+}
+
+TEST("Stack pointers and local arrays")
+{
+    _check_return("test/codegen/pointers.c", 42);
+}
+
+TEST("Hash map")
+{
+    char *output;
+    int status = _run_occ(NULL, true, &output);
+    if (status)
+        fputs(output, stderr);
+    free(output);
+    assert(status == 0);
+}
+
+TEST("Diagnostic for unsupported floating-point expressions")
+{
+    char *output;
+    int status = _run_occ("test/codegen/unsupported.c", true, &output);
+    bool diagnosed = strstr(output, "unsupported expression type") != NULL;
+    bool generated = strstr(output, ".entry ") || strstr(output, ".func ");
+    if (status != 1 || !diagnosed || generated)
+        fputs(output, stderr);
+    free(output);
+    assert(status == 1 && diagnosed && !generated);
 }

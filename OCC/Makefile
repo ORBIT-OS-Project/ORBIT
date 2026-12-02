@@ -1,5 +1,6 @@
 SYSTEM_DIR ?= ../SYSTEM
 OASM_DIR ?= ../OASM
+LIBS_DIR ?= ../LIBS
 CFLAGS := -std=c11 -g -fno-common -Wall -Wno-switch -iquote include -I$(SYSTEM_DIR)/include
 BUILD_DIR ?= build
 
@@ -12,10 +13,9 @@ SYSTEM_HEADERS := $(wildcard $(SYSTEM_DIR)/include/*/*.h) $(wildcard $(SYSTEM_DI
 SYSTEM_OBJ := $(patsubst $(SYSTEM_DIR)/src/%.c,$(BUILD_DIR)/obj-system/%.o,$(SYSTEM_SRC))
 SYSTEM_LIB := $(BUILD_DIR)/lib/libsystem.a
 
-CODEGEN_TEST_DIR := $(BUILD_DIR)/codegen
-VM_RUNNER := $(CODEGEN_TEST_DIR)/runner
-OASM_BUILD_DIR := $(abspath $(CODEGEN_TEST_DIR)/oasm)
-OASM_BIN := $(OASM_BUILD_DIR)/bin/oasm
+VM_RUNNER := $(BUILD_DIR)/codegen/runner
+OASM_SRC := $(wildcard $(OASM_DIR)/src/*.c)
+OASM_HEADER := $(OASM_DIR)/include/oasm.h
 
 all: $(OCC_BIN)
 
@@ -36,27 +36,14 @@ $(SYSTEM_LIB): $(SYSTEM_OBJ)
 	rm -f $@
 	$(AR) rcs $@ $^
 
-$(VM_RUNNER): test/codegen/runner.c $(SYSTEM_DIR)/test/utils.h $(SYSTEM_LIB)
+$(VM_RUNNER): test/codegen/runner.c $(OASM_SRC) $(OASM_HEADER) \
+		$(SYSTEM_DIR)/test/utils.h $(LIBS_DIR)/libtest.h $(SYSTEM_LIB)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -iquote $(SYSTEM_DIR)/test $< $(SYSTEM_LIB) -o $@
+	$(CC) $(CFLAGS) -I$(OASM_DIR)/include -iquote $(SYSTEM_DIR)/test -iquote $(LIBS_DIR) \
+		$(filter %.c %.a,$^) -o $@ $(LDFLAGS)
 
 test: $(OCC_BIN) $(VM_RUNNER)
-	$(MAKE) -C $(OASM_DIR) BUILD_DIR=$(OASM_BUILD_DIR) all
-	$(OCC_BIN) -S -o $(CODEGEN_TEST_DIR)/control.oasm test/codegen/control.c
-	OASM="$(OASM_BIN)" $(OCC_BIN) -o $(CODEGEN_TEST_DIR)/control.exe $(CODEGEN_TEST_DIR)/control.oasm
-	$(VM_RUNNER) $(CODEGEN_TEST_DIR)/control.exe
-	OASM="$(OASM_BIN)" $(OCC_BIN) -o $(CODEGEN_TEST_DIR)/calls.exe test/codegen/calls.c
-	$(VM_RUNNER) $(CODEGEN_TEST_DIR)/calls.exe
-	OASM="$(OASM_BIN)" $(OCC_BIN) -o $(CODEGEN_TEST_DIR)/pointers.exe test/codegen/pointers.c
-	$(VM_RUNNER) $(CODEGEN_TEST_DIR)/pointers.exe
-	$(OCC_BIN) -hashmap-test
-	@printf '%s\n' 'PASS: Hash map'
-	@set -e; \
-	printf '%s\n' 'int main(void) { return 1.5; }' | \
-	    $(OCC_BIN) -S -x c -o - - > $(CODEGEN_TEST_DIR)/unsupported.oasm 2> $(CODEGEN_TEST_DIR)/unsupported.err && exit 1; \
-	test ! -s $(CODEGEN_TEST_DIR)/unsupported.oasm; \
-	grep -q 'unsupported expression type' $(CODEGEN_TEST_DIR)/unsupported.err
-	@printf '%s\n' 'PASS: Diagnostic for unsupported floating-point expressions'
+	OCC_TEST_BIN="$(abspath $(OCC_BIN))" $(VM_RUNNER)
 
 clean:
 	rm -rf $(BUILD_DIR) tmp*
