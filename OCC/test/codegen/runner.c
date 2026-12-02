@@ -191,7 +191,7 @@ static void _expect_occ_output(char *args[], int expected_status, const char *ex
 
 TEST("Driver help")
 {
-    _expect_occ_output((char *[]){NULL, "--help", NULL}, 0, "occ [-E | -M]");
+    _expect_occ_output((char *[]){NULL, "--help", NULL}, 0, "occ [-c | -E | -M]");
 }
 
 TEST("Preprocessor include paths and include_next")
@@ -343,4 +343,96 @@ TEST("Diagnose an undefined function before writing bytecode")
         (char *[]){NULL, "-o", "-", DRIVER_DIR "unresolved.c", NULL},
         1,
         "undefined function: missing");
+}
+
+#define LINK_DIR "test/codegen/link/"
+#define LINK_MAIN LINK_DIR "main.c"
+#define LINK_HELPER LINK_DIR "helper.c"
+
+static bool _has_constant(const char *program, const char *name)
+{
+    vm_header_t header;
+    memcpy(&header, program, sizeof(header));
+    const char *constant = program + sizeof(header);
+    size_t remaining = header.constants_size;
+    while (remaining >= sizeof(uint32_t)) {
+        uint32_t size;
+        memcpy(&size, constant, sizeof(size));
+        remaining -= sizeof(size);
+        constant += sizeof(size);
+        assert(size <= remaining);
+        if (strlen(name) == size && !memcmp(constant, name, size))
+            return true;
+        remaining -= size;
+        constant += size;
+    }
+    return false;
+}
+
+static void _check_linked_code(char *args[])
+{
+    char *program;
+    size_t size;
+    assert(_run_occ(args, false, &program, &size) == 0);
+    _check_package("linked package", program, size, 42);
+    assert(_has_constant(program, "bounce"));
+    assert(_has_constant(program, "back"));
+    assert(!_has_constant(program, "unused_export"));
+    assert(!_has_constant(program, "_unused_helper"));
+    assert(!_has_constant(program, "missing"));
+    free(program);
+}
+
+TEST("Link multiple C inputs and strip unreachable functions")
+{
+    _check_linked_code((char *[]){NULL, "-o", "-", LINK_MAIN, LINK_HELPER, NULL});
+}
+
+TEST("Compile independently and link ORBIT objects")
+{
+    char directory[] = "/tmp/occ-link-test.XXXXXX";
+    assert(mkdtemp(directory));
+    char main_object[sizeof(directory) + sizeof("/main.o")];
+    char helper_object[sizeof(directory) + sizeof("/helper.o")];
+    snprintf(main_object, sizeof(main_object), "%s/main.o", directory);
+    snprintf(helper_object, sizeof(helper_object), "%s/helper.o", directory);
+
+    char *output;
+    assert(
+        _run_occ((char *[]){NULL, "-c", LINK_MAIN, "-o", main_object, NULL}, false, &output, NULL)
+        == 0);
+    free(output);
+    assert(
+        _run_occ((char *[]){NULL, "-c", LINK_HELPER, "-o", helper_object, NULL}, false, &output, NULL)
+        == 0);
+    free(output);
+
+    _check_linked_code((char *[]){NULL, "-o", "-", helper_object, main_object, NULL});
+    _check_linked_code((char *[]){NULL, "-o", "-", main_object, LINK_HELPER, NULL});
+
+    FILE *truncated = fopen(helper_object, "wb");
+    assert(truncated);
+    assert(fputs("OCCO", truncated) >= 0);
+    assert(fclose(truncated) == 0);
+    _expect_occ_output(
+        (char *[]){NULL, "-o", "-", helper_object, main_object, NULL}, 1, "invalid ORBIT object");
+    assert(unlink(main_object) == 0);
+    assert(unlink(helper_object) == 0);
+    assert(rmdir(directory) == 0);
+}
+
+TEST("Reject duplicate external definitions")
+{
+    _expect_occ_output(
+        (char *[]){NULL, "-o", "-", LINK_MAIN, LINK_HELPER, LINK_DIR "mismatch.c", NULL},
+        1,
+        "duplicate definition of bounce");
+}
+
+TEST("Reject incompatible cross-file calls")
+{
+    _expect_occ_output(
+        (char *[]){NULL, "-o", "-", LINK_MAIN, LINK_DIR "mismatch.c", NULL},
+        1,
+        "incompatible call to bounce");
 }

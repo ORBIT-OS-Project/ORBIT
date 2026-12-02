@@ -20,7 +20,7 @@ $(OCC_BIN): $(OBJ_FILES) $(SYSTEM_LIB)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/obj/%.o: src/%.c include/occ.h $(SYSTEM_DIR)/include/VM/emitter.h $(SYSTEM_DIR)/include/VM/vm.h
+$(BUILD_DIR)/obj/%.o: src/%.c include/occ.h include/object.h $(SYSTEM_DIR)/include/VM/emitter.h $(SYSTEM_DIR)/include/VM/vm.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "occ.h"
+#include "object.h"
 
 typedef enum {
     FILE_NONE,
@@ -30,12 +30,14 @@ static string_array_t _std_include_paths;
 
 char *base_file;
 static char *_output_file;
+static int _object_fd = -1;
+static char *_dependency_target;
 
 static string_array_t _input_paths;
 
 static void _usage(int status)
 {
-    fprintf(stderr, "occ [-E | -M] [-o path] input\n");
+    fprintf(stderr, "occ [-c | -E | -M] [-o path] input...\n");
     exit(status);
 }
 
@@ -49,6 +51,11 @@ static bool _take_arg(char *arg)
         "-x",
         "-MF",
         "-MT",
+        "-MQ",
+        "-cc1-input",
+        "-cc1-output",
+        "-cc1-object-fd",
+        "-cc1-dep-target",
     };
 
     for (int i = 0; i < sizeof(x) / sizeof(*x); i++)
@@ -259,6 +266,16 @@ static void _parse_args(int argc, char **argv)
             continue;
         }
 
+        if (!strcmp(argv[i], "-cc1-object-fd")) {
+            _object_fd = atoi(argv[++i]);
+            continue;
+        }
+
+        if (!strcmp(argv[i], "-cc1-dep-target")) {
+            _dependency_target = argv[++i];
+            continue;
+        }
+
         if (!strcmp(argv[i], "-idirafter")) {
             strarray_push(&idirafter, argv[++i]);
             continue;
@@ -323,7 +340,7 @@ static char *_replace_extn(char *tmpl, char *extn)
     return format("%s%s", filename, extn);
 }
 
-static void _run_subprocess(char **argv)
+static pid_t _start_subprocess(char **argv, const int *output_pipe)
 {
     if (_opt_hash_hash_hash) {
         fprintf(stderr, "%s", argv[0]);
@@ -336,11 +353,18 @@ static void _run_subprocess(char **argv)
     if (child == -1)
         error("fork failed: %s", strerror(errno));
     if (child == 0) {
+        if (output_pipe)
+            close(output_pipe[0]);
         execvp(argv[0], argv);
         fprintf(stderr, "exec failed: %s: %s\n", argv[0], strerror(errno));
         _exit(1);
     }
 
+    return child;
+}
+
+static void _wait_subprocess(pid_t child)
+{
     int status;
     pid_t waited;
     do {
@@ -352,7 +376,8 @@ static void _run_subprocess(char **argv)
         exit(1);
 }
 
-static void _run_cc1(int argc, char **argv, char *input, char *output)
+static pid_t _start_cc1(
+    int argc, char **argv, char *input, char *output, char *dependency_target, const int *output_pipe)
 {
     char **args = calloc(argc + 10, sizeof(char *));
     memcpy(args, argv, argc * sizeof(char *));
@@ -368,7 +393,19 @@ static void _run_cc1(int argc, char **argv, char *input, char *output)
         args[argc++] = output;
     }
 
-    _run_subprocess(args);
+    if (dependency_target) {
+        args[argc++] = "-cc1-dep-target";
+        args[argc++] = dependency_target;
+    }
+    if (output_pipe) {
+        args[argc++] = "-cc1-object-fd";
+        args[argc++] = format("%d", output_pipe[1]);
+    }
+    pid_t child = _start_subprocess(args, output_pipe);
+    if (output_pipe)
+        free(args[argc - 1]);
+    free(args);
+    return child;
 }
 
 static void _print_tokens(token_t *tok)
@@ -404,7 +441,7 @@ static void _print_dependencies(void)
     if (_opt_mf)
         path = _opt_mf;
     else if (_opt_md)
-        path = _replace_extn(_opt_o ? _opt_o : base_file, ".d");
+        path = _replace_extn(_dependency_target ? _dependency_target : base_file, ".d");
     else if (_opt_o)
         path = _opt_o;
     else
@@ -414,7 +451,7 @@ static void _print_dependencies(void)
     if (_opt_mt)
         fprintf(out, "%s:", _opt_mt);
     else {
-        char *target = _opt_md && _opt_o ? _opt_o : _replace_extn(base_file, ".exe");
+        char *target = _dependency_target ? _dependency_target : _replace_extn(base_file, ".exe");
         fprintf(out, "%s:", _quote_makefile(target));
     }
 
@@ -492,23 +529,27 @@ static void _cc1(void)
         return;
     }
 
-    obj_t *prog = parse(tok);
+    object_t object = {0};
+    codegen(parse(tok), &object);
+    FILE *out = _object_fd == -1 ? _open_file(_output_file) : fdopen(_object_fd, "wb");
+    if (!out)
+        error("cannot open ORBIT object stream: %s", strerror(errno));
+    write_object(&object, out);
+    if (fclose(out))
+        error("cannot write ORBIT object: %s", strerror(errno));
+}
 
-    vm_emitter_t app = {0};
-    if (!init_vm_emitter(&app, "app", "", 0, 0))
-        error("out of memory initializing ORBIT bytecode emitter");
-    codegen(prog, &app);
-
-    FILE *out = _open_file(_output_file);
+static void _write_package(vm_emitter_t *app, char *path)
+{
+    FILE *out = _open_file(path);
     unsigned char buffer[4096];
-    while (!app.is_done) {
+    while (!app->is_done) {
         size_t written;
-        if (!emit_vm_bytecode(&app, buffer, sizeof(buffer), &written))
+        if (!emit_vm_bytecode(app, buffer, sizeof(buffer), &written))
             error("cannot emit ORBIT bytecode");
         if (fwrite(buffer, 1, written, out) != written)
             error("cannot write ORBIT package: %s", strerror(errno));
     }
-    free_vm_emitter(&app);
     if (fclose(out))
         error("cannot write ORBIT package: %s", strerror(errno));
 }
@@ -519,17 +560,54 @@ bool file_exists(char *path)
     return !stat(path, &st);
 }
 
-static void _check_input(char *filename)
+static char *_read_object_bytes(FILE *input, const char *path, size_t *size)
 {
-    if (_opt_x != FILE_C && !_endswith(filename, ".c"))
-        error("<command line>: unknown file extension: %s", filename);
+    char *bytes;
+    FILE *buffer = open_memstream(&bytes, size);
+    if (!buffer)
+        error("cannot buffer ORBIT object: %s", strerror(errno));
+    unsigned char chunk[4096];
+    size_t count;
+    while ((count = fread(chunk, 1, sizeof(chunk), input)) != 0)
+        if (fwrite(chunk, 1, count, buffer) != count)
+            error("cannot buffer ORBIT object: %s", strerror(errno));
+    if (ferror(input) || fclose(input))
+        error("cannot read %s: %s", path, strerror(errno));
+    if (fclose(buffer))
+        error("cannot buffer ORBIT object: %s", strerror(errno));
+    return bytes;
+}
+
+static object_t *_load_object(char *input, int argc, char **argv, char *dependency_target)
+{
+    FILE *stream;
+    pid_t child = 0;
+    if (_opt_x == FILE_NONE && _endswith(input, ".o")) {
+        stream = fopen(input, "rb");
+    } else {
+        int fds[2];
+        if (pipe(fds))
+            error("cannot open pipe: %s", strerror(errno));
+        child = _start_cc1(argc, argv, input, NULL, dependency_target, fds);
+        close(fds[1]);
+        stream = fdopen(fds[0], "rb");
+    }
+    if (!stream)
+        error("cannot open %s: %s", input, strerror(errno));
+
+    size_t size;
+    char *bytes = _read_object_bytes(stream, input, &size);
+    if (child)
+        _wait_subprocess(child);
+    object_t *object = read_object(bytes, size, input);
+    free(bytes);
+    return object;
 }
 
 int main(int argc, char **argv)
 {
     init_macros();
     _parse_args(argc, argv);
-
     if (_opt_cc1) {
         _add_default_include_paths(argv[0]);
         _cc1();
@@ -537,21 +615,48 @@ int main(int argc, char **argv)
     }
 
     bool preprocess_only = _opt_e || _opt_m;
-    if (!preprocess_only && _opt_c)
-        error("ORBIT has no relocatable object output");
-    if (_input_paths.len > 1 && (!preprocess_only || _opt_o))
-        error("this output mode requires a single input file");
-    if (!preprocess_only && _opt_md && _opt_o && !strcmp(_opt_o, "-") && _opt_mf
-        && !strcmp(_opt_mf, "-"))
-        error("cannot write both bytecode and dependencies to standard output");
+    bool link = !preprocess_only && !_opt_c;
+    if (!link && _input_paths.len > 1 && _opt_o)
+        error("this output mode requires a single input when using -o");
 
+    int source_count = 0;
     for (int i = 0; i < _input_paths.len; i++) {
         char *input = _input_paths.data[i];
-        _check_input(input);
-        char *output = NULL;
-        if (!preprocess_only)
-            output = _opt_o ? _opt_o : _replace_extn(input, ".exe");
-        _run_cc1(argc, argv, input, output);
+        if (_opt_x == FILE_C || _endswith(input, ".c"))
+            source_count++;
+        else if (!link || !_endswith(input, ".o"))
+            error("<command line>: unknown file extension: %s", input);
     }
+    if (!preprocess_only && _opt_md && _opt_mf) {
+        if (source_count > 1)
+            error("dependency output with -MF requires a single C input");
+        if (!strcmp(_opt_mf, "-") && _opt_o && !strcmp(_opt_o, "-"))
+            error("cannot write both ORBIT binary output and dependencies to standard output");
+    }
+
+    if (!link) {
+        for (int i = 0; i < _input_paths.len; i++) {
+            char *input = _input_paths.data[i];
+            char *output = preprocess_only ? NULL : _opt_o ? _opt_o : _replace_extn(input, ".o");
+            _wait_subprocess(_start_cc1(argc, argv, input, output, output, NULL));
+        }
+        return 0;
+    }
+
+    char *output = _opt_o;
+    if (!output)
+        output = _input_paths.len == 1 ? _replace_extn(_input_paths.data[0], ".exe") : "a.exe";
+    object_t *objects = NULL;
+    object_t **next = &objects;
+    for (int i = 0; i < _input_paths.len; i++) {
+        char *input = _input_paths.data[i];
+        char *target = _input_paths.len == 1 ? output : _replace_extn(input, ".o");
+        *next = _load_object(input, argc, argv, target);
+        next = &(*next)->next;
+    }
+    vm_emitter_t app = {0};
+    link_objects(objects, &app);
+    _write_package(&app, output);
+    free_vm_emitter(&app);
     return 0;
 }

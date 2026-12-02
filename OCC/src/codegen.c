@@ -3,27 +3,26 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "occ.h"
+#include "object.h"
 
 enum { WORD_BYTES = 4, FRAME_ALIGN_WORDS = 2 };
 
 typedef struct
 {
-    vm_emit_block_t **target;
+    uint32_t target;
 } label_t;
 
 typedef struct _branch_fixup
 {
     struct _branch_fixup *next;
-    vm_emit_block_t *operand;
+    uint32_t operand;
     label_t *label;
 } branch_fixup_t;
 
 typedef struct
 {
-    vm_emitter_t *app;
-    vm_emit_block_t *function;
-    hash_map_t *functions;
+    arena_t arena;
+    function_t *function;
     hash_map_t labels;
     branch_fixup_t *fixups;
     int first_temp;
@@ -41,8 +40,12 @@ static void _reserve(codegen_t *gen, int reg)
 
 static void _word(codegen_t *gen, uint32_t word)
 {
-    if (!push_vm_word(gen->app, gen->function, word))
-        error("out of memory emitting ORBIT bytecode");
+    function_t *fn = gen->function;
+    if (fn->code_count == UINT32_MAX / WORD_BYTES)
+        error("ORBIT function is too large: %s", fn->name);
+    if (fn->code_count == fn->code_capacity)
+        fn->code = object_grow(fn->code, &fn->code_capacity, sizeof(*fn->code));
+    fn->code[fn->code_count++] = word;
 }
 
 static void _unary(codegen_t *gen, uint32_t op, uint32_t src, uint32_t dst)
@@ -61,8 +64,8 @@ static void _constant(codegen_t *gen, uint64_t value, int dst, int words)
 {
     if (words == 2) {
         _word(gen, VM_OPCODE_MOVIRL);
-        if (!push_vm_dword(gen->app, gen->function, value))
-            error("out of memory emitting ORBIT bytecode");
+        _word(gen, (uint32_t) value);
+        _word(gen, (uint32_t) (value >> 32));
         _word(gen, dst);
     } else {
         _imm(gen, (uint32_t) value, dst);
@@ -83,10 +86,10 @@ static void _binary(codegen_t *gen, uint32_t op, int lhs, int rhs, int dst)
 
 static label_t *_label(codegen_t *gen)
 {
-    label_t *label = arena_alloc(&gen->app->arena, sizeof(*label));
+    label_t *label = arena_alloc(&gen->arena, sizeof(*label));
     if (!label)
         error("out of memory emitting ORBIT bytecode");
-    *label = (label_t){0};
+    label->target = UINT32_MAX;
     return label;
 }
 
@@ -102,18 +105,18 @@ static label_t *_source_label(codegen_t *gen, char *name)
 
 static void _place(codegen_t *gen, label_t *label)
 {
-    vm_emit_function_t *fn = &gen->function->data.function;
-    label->target = fn->tail ? &fn->tail->next : &fn->head;
+    label->target = gen->function->code_count;
 }
 
 static void _branch_target(codegen_t *gen, label_t *label)
 {
-    vm_emit_block_t *operand = push_vm_address(gen->app, gen->function, NULL);
-    branch_fixup_t *fixup = arena_alloc(&gen->app->arena, sizeof(*fixup));
-    if (!operand || !fixup)
+    branch_fixup_t *fixup = arena_alloc(&gen->arena, sizeof(*fixup));
+    if (!fixup)
         error("out of memory emitting ORBIT bytecode");
-    *fixup = (branch_fixup_t){.next = gen->fixups, .operand = operand, .label = label};
+    *fixup
+        = (branch_fixup_t){.next = gen->fixups, .operand = gen->function->code_count, .label = label};
     gen->fixups = fixup;
+    _word(gen, 0);
 }
 
 static void _jump(codegen_t *gen, label_t *label)
@@ -389,12 +392,17 @@ static void _call(codegen_t *gen, node_t *node, int dst)
         _expr(gen, arg, reg);
         reg += _words(arg->ty);
     }
-    vm_emit_block_t *target = hashmap_get(gen->functions, callee->var->name);
-    if (!target)
-        error_tok(callee->tok, "undefined function: %s", callee->var->name);
+    function_t *fn = gen->function;
+    if (fn->call_count == fn->call_capacity)
+        fn->calls = object_grow(fn->calls, &fn->call_capacity, sizeof(*fn->calls));
+    fn->calls[fn->call_count] = (call_ref_t){
+        .name = callee->var->name,
+        .args = reg - base,
+        .returns = node->ty->kind == TYPE_VOID ? 0 : _words(node->ty),
+        .is_local = callee->var->is_static,
+    };
     _word(gen, VM_OPCODE_CALL);
-    if (!push_vm_address(gen->app, gen->function, target))
-        error("out of memory emitting ORBIT bytecode");
+    _word(gen, fn->call_count++);
     _word(gen, base);
     if (node->ty->kind != TYPE_VOID)
         _move(gen, base, dst, _words(node->ty));
@@ -593,7 +601,7 @@ static void _stmt(codegen_t *gen, node_t *node)
     }
 }
 
-static void _function(obj_t *fn, vm_emitter_t *app, hash_map_t *functions)
+static void _function(obj_t *fn, function_t *function)
 {
     type_t *result = fn->ty->return_ty;
     if (!_is_scalar(result) && result->kind != TYPE_VOID)
@@ -608,9 +616,7 @@ static void _function(obj_t *fn, vm_emitter_t *app, hash_map_t *functions)
         args += _words(param->ty);
     }
 
-    bool is_main = !strcmp(fn->name, "main");
-    if (is_main && args)
-        error_tok(fn->ty->name, "ORBIT entry function must take no arguments");
+    bool is_main = !fn->is_static && !strcmp(fn->name, "main");
 
     int return_words = result->kind == TYPE_VOID ? 0 : _words(result);
     int next_reg = MAX(args, return_words);
@@ -624,11 +630,8 @@ static void _function(obj_t *fn, vm_emitter_t *app, hash_map_t *functions)
         next_reg += _object_words(local->ty);
     }
 
-    vm_emit_block_t *function = hashmap_get(functions, fn->name);
     codegen_t gen = {
-        .app = app,
         .function = function,
-        .functions = functions,
         .first_temp = next_reg,
         .regs = next_reg,
         .return_words = return_words,
@@ -647,35 +650,31 @@ static void _function(obj_t *fn, vm_emitter_t *app, hash_map_t *functions)
     _word(&gen, VM_OPCODE_RET);
 
     for (branch_fixup_t *fixup = gen.fixups; fixup; fixup = fixup->next) {
-        if (!fixup->label->target || !*fixup->label->target)
+        if (fixup->label->target >= function->code_count)
             UNREACHABLE();
-        fixup->operand->data.address.address = *fixup->label->target;
+        function->code[fixup->operand] = fixup->label->target;
     }
     free(gen.labels.buckets);
-    function->data.function.args = args;
-    function->data.function.regs = gen.regs;
-    function->data.function.return_size = return_words;
+    arena_deinit(&gen.arena);
+    function->args = args;
+    function->regs = gen.regs;
+    function->returns = return_words;
 }
 
-void codegen(obj_t *prog, vm_emitter_t *app)
+void codegen(obj_t *prog, object_t *object)
 {
-    hash_map_t functions = {};
+    function_t **next = &object->functions;
     for (obj_t *fn = prog; fn; fn = fn->next) {
         if (!fn->is_function || !fn->is_definition || !fn->is_live)
             continue;
-        vm_emit_block_t *function = new_vm_function(app, fn->name, 0, 0, 0);
+        function_t *function = calloc(1, sizeof(*function));
         if (!function)
-            error("out of memory emitting ORBIT bytecode");
-        hashmap_put(&functions, fn->name, function);
-        if (!strcmp(fn->name, "main"))
-            set_entry_point(app, function);
+            error("out of memory generating ORBIT code");
+        function->name = fn->name;
+        function->is_local = fn->is_static;
+        function->object = object;
+        _function(fn, function);
+        *next = function;
+        next = &function->next;
     }
-
-    if (!app->header->data.header.entrypoint)
-        error("ORBIT package requires a definition of main");
-
-    for (obj_t *fn = prog; fn; fn = fn->next)
-        if (fn->is_function && fn->is_definition && fn->is_live)
-            _function(fn, app, &functions);
-    free(functions.buckets);
 }

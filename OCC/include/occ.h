@@ -358,7 +358,6 @@ type_t *enum_type(void);
 type_t *struct_type(void);
 void add_type(node_t *node);
 
-void codegen(obj_t *prog, vm_emitter_t *app);
 int align_to(int n, int align);
 
 int encode_utf8(char *buf, uint32_t c);
