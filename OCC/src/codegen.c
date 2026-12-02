@@ -4,20 +4,33 @@
  */
 
 #include "occ.h"
-#include <inttypes.h>
 
 enum { WORD_BYTES = 4, FRAME_ALIGN_WORDS = 2 };
 
 typedef struct
 {
-    FILE *out;
+    vm_emit_block_t **target;
+} label_t;
+
+typedef struct _branch_fixup
+{
+    struct _branch_fixup *next;
+    vm_emit_block_t *operand;
+    label_t *label;
+} branch_fixup_t;
+
+typedef struct
+{
+    vm_emitter_t *app;
+    vm_emit_block_t *function;
+    hash_map_t *functions;
+    hash_map_t labels;
+    branch_fixup_t *fixups;
     int first_temp;
     int regs;
-    unsigned next_label;
     int return_words;
 } codegen_t;
 
-static char *_function_name(const char *name);
 static void _expr(codegen_t *gen, node_t *node, int dst);
 static void _stmt(codegen_t *gen, node_t *node);
 
@@ -26,53 +39,93 @@ static void _reserve(codegen_t *gen, int reg)
     gen->regs = MAX(gen->regs, reg + 1);
 }
 
+static void _word(codegen_t *gen, uint32_t word)
+{
+    if (!push_vm_word(gen->app, gen->function, word))
+        error("out of memory emitting ORBIT bytecode");
+}
+
+static void _unary(codegen_t *gen, uint32_t op, uint32_t src, uint32_t dst)
+{
+    _word(gen, op);
+    _word(gen, src);
+    _word(gen, dst);
+}
+
 static void _imm(codegen_t *gen, uint32_t value, int dst)
 {
-    fprintf(gen->out, "    movir 0x%" PRIx32 ", r%d\n", value, dst);
+    _unary(gen, VM_OPCODE_MOVIR, value, dst);
 }
 
 static void _constant(codegen_t *gen, uint64_t value, int dst, int words)
 {
-    if (words == 2)
-        fprintf(gen->out, "    movirl 0x%" PRIx64 ", r%d\n", value, dst);
-    else
+    if (words == 2) {
+        _word(gen, VM_OPCODE_MOVIRL);
+        if (!push_vm_dword(gen->app, gen->function, value))
+            error("out of memory emitting ORBIT bytecode");
+        _word(gen, dst);
+    } else {
         _imm(gen, (uint32_t) value, dst);
+    }
 }
 
 static void _move(codegen_t *gen, int src, int dst, int words)
 {
     if (src != dst)
-        fprintf(gen->out, "    %s r%d, r%d\n", words == 2 ? "movrrl" : "movrr", src, dst);
+        _unary(gen, words == 2 ? VM_OPCODE_MOVRRL : VM_OPCODE_MOVRR, src, dst);
 }
 
-static void _binary(codegen_t *gen, const char *op, int lhs, int rhs, int dst)
+static void _binary(codegen_t *gen, uint32_t op, int lhs, int rhs, int dst)
 {
-    fprintf(gen->out, "    %s r%d, r%d, r%d\n", op, lhs, rhs, dst);
+    _unary(gen, op, lhs, rhs);
+    _word(gen, dst);
 }
 
-static char *_label(codegen_t *gen)
+static label_t *_label(codegen_t *gen)
 {
-    return format(".gen%u", gen->next_label++);
+    label_t *label = arena_alloc(&gen->app->arena, sizeof(*label));
+    if (!label)
+        error("out of memory emitting ORBIT bytecode");
+    *label = (label_t){0};
+    return label;
 }
 
-static char *_source_label(char *label)
+static label_t *_source_label(codegen_t *gen, char *name)
 {
-    return format(".ast%s", strrchr(label, '.') + 1);
+    label_t *label = hashmap_get(&gen->labels, name);
+    if (!label) {
+        label = _label(gen);
+        hashmap_put(&gen->labels, name, label);
+    }
+    return label;
 }
 
-static void _place(codegen_t *gen, const char *label)
+static void _place(codegen_t *gen, label_t *label)
 {
-    fprintf(gen->out, "%s:\n", label);
+    vm_emit_function_t *fn = &gen->function->data.function;
+    label->target = fn->tail ? &fn->tail->next : &fn->head;
 }
 
-static void _jump(codegen_t *gen, const char *label)
+static void _branch_target(codegen_t *gen, label_t *label)
 {
-    fprintf(gen->out, "    jump %s\n", label);
+    vm_emit_block_t *operand = push_vm_address(gen->app, gen->function, NULL);
+    branch_fixup_t *fixup = arena_alloc(&gen->app->arena, sizeof(*fixup));
+    if (!operand || !fixup)
+        error("out of memory emitting ORBIT bytecode");
+    *fixup = (branch_fixup_t){.next = gen->fixups, .operand = operand, .label = label};
+    gen->fixups = fixup;
 }
 
-static void _branch(codegen_t *gen, int reg, bool when_true, const char *label)
+static void _jump(codegen_t *gen, label_t *label)
 {
-    fprintf(gen->out, "    %s r%d, 0, %s\n", when_true ? "jneri" : "jeri", reg, label);
+    _word(gen, VM_OPCODE_JUMP);
+    _branch_target(gen, label);
+}
+
+static void _branch(codegen_t *gen, int reg, bool when_true, label_t *label)
+{
+    _unary(gen, when_true ? VM_OPCODE_JNERI : VM_OPCODE_JERI, reg, 0);
+    _branch_target(gen, label);
 }
 
 static int _words(type_t *ty)
@@ -94,7 +147,7 @@ static void _truth(codegen_t *gen, node_t *node, int reg)
 {
     _expr(gen, node, reg);
     if (_words(node->ty) == 2)
-        _binary(gen, "or", reg, reg + 1, reg);
+        _binary(gen, VM_OPCODE_OR, reg, reg + 1, reg);
 }
 
 static void _cast_integer(codegen_t *gen, type_t *from, type_t *to, int dst)
@@ -102,10 +155,10 @@ static void _cast_integer(codegen_t *gen, type_t *from, type_t *to, int dst)
     int tmp = dst + 1;
     if (to->kind == TYPE_BOOL) {
         if (_words(from) == 2)
-            _binary(gen, "or", dst, dst + 1, dst);
+            _binary(gen, VM_OPCODE_OR, dst, dst + 1, dst);
         _reserve(gen, tmp);
         _imm(gen, 0, tmp);
-        _binary(gen, "ne", dst, tmp, dst);
+        _binary(gen, VM_OPCODE_NE, dst, tmp, dst);
         return;
     }
 
@@ -113,8 +166,8 @@ static void _cast_integer(codegen_t *gen, type_t *from, type_t *to, int dst)
         _imm(gen, 0, tmp);
         if (is_integer(from) && !from->is_unsigned && from->kind != TYPE_BOOL) {
             _reserve(gen, tmp + 1);
-            _binary(gen, "lti", dst, tmp, tmp + 1);
-            _binary(gen, "sub", tmp, tmp + 1, tmp);
+            _binary(gen, VM_OPCODE_LTI, dst, tmp, tmp + 1);
+            _binary(gen, VM_OPCODE_SUB, tmp, tmp + 1, tmp);
         }
         return;
     }
@@ -125,11 +178,11 @@ static void _cast_integer(codegen_t *gen, type_t *from, type_t *to, int dst)
     _reserve(gen, tmp);
     uint32_t sign = UINT32_C(1) << (to->size * 8 - 1);
     _imm(gen, 2 * sign - 1, tmp);
-    _binary(gen, "and", dst, tmp, dst);
+    _binary(gen, VM_OPCODE_AND, dst, tmp, dst);
     if (!to->is_unsigned) {
         _imm(gen, sign, tmp);
-        _binary(gen, "xor", dst, tmp, dst);
-        _binary(gen, "sub", dst, tmp, dst);
+        _binary(gen, VM_OPCODE_XOR, dst, tmp, dst);
+        _binary(gen, VM_OPCODE_SUB, dst, tmp, dst);
     }
 }
 
@@ -145,7 +198,7 @@ static void _address(codegen_t *gen, node_t *node, int dst)
     switch (node->kind) {
     case NODE_VAR:
         _require_local(node);
-        fprintf(gen->out, "    addr r%d, r%d\n", node->var->offset, dst);
+        _unary(gen, VM_OPCODE_ADDR, node->var->offset, dst);
         return;
     case NODE_DEREF:
         _expr(gen, node->lhs, dst);
@@ -166,25 +219,25 @@ static void _load(codegen_t *gen, type_t *ty, int dst)
     _imm(gen, 0, offset);
     switch (ty->size) {
     case 1:
-        _binary(gen, "oratb", dst, offset, dst);
+        _binary(gen, VM_OPCODE_ORATB, dst, offset, dst);
         break;
     case 2: {
         int high = offset + 1;
         _reserve(gen, high);
         _imm(gen, 1, offset);
-        _binary(gen, "oratb", dst, offset, high);
+        _binary(gen, VM_OPCODE_ORATB, dst, offset, high);
         _imm(gen, 0, offset);
-        _binary(gen, "oratb", dst, offset, dst);
+        _binary(gen, VM_OPCODE_ORATB, dst, offset, dst);
         _imm(gen, 8, offset);
-        _binary(gen, "shl", high, offset, high);
-        _binary(gen, "or", dst, high, dst);
+        _binary(gen, VM_OPCODE_SHL, high, offset, high);
+        _binary(gen, VM_OPCODE_OR, dst, high, dst);
         break;
     }
     case 4:
-        _binary(gen, "orat", dst, offset, dst);
+        _binary(gen, VM_OPCODE_ORAT, dst, offset, dst);
         break;
     case 8:
-        _binary(gen, "oratl", dst, offset, dst);
+        _binary(gen, VM_OPCODE_ORATL, dst, offset, dst);
         break;
     default:
         UNREACHABLE();
@@ -200,23 +253,23 @@ static void _store(codegen_t *gen, type_t *ty, int addr, int src)
     _imm(gen, 0, offset);
     switch (ty->size) {
     case 1:
-        _binary(gen, "owatb", addr, offset, src);
+        _binary(gen, VM_OPCODE_OWATB, addr, offset, src);
         return;
     case 2: {
         int high = offset + 1;
         _reserve(gen, high);
-        _binary(gen, "owatb", addr, offset, src);
+        _binary(gen, VM_OPCODE_OWATB, addr, offset, src);
         _imm(gen, 8, offset);
-        _binary(gen, "shr", src, offset, high);
+        _binary(gen, VM_OPCODE_SHR, src, offset, high);
         _imm(gen, 1, offset);
-        _binary(gen, "owatb", addr, offset, high);
+        _binary(gen, VM_OPCODE_OWATB, addr, offset, high);
         return;
     }
     case 4:
-        _binary(gen, "owat", addr, offset, src);
+        _binary(gen, VM_OPCODE_OWAT, addr, offset, src);
         return;
     case 8:
-        _binary(gen, "owatl", addr, offset, src);
+        _binary(gen, VM_OPCODE_OWATL, addr, offset, src);
         return;
     default:
         UNREACHABLE();
@@ -235,58 +288,58 @@ static void _zero_local(codegen_t *gen, obj_t *local, int dst)
     int zero = dst + 2;
     int step = dst + 3;
     _reserve(gen, step);
-    fprintf(gen->out, "    addr r%d, r%d\n", local->offset, dst);
+    _unary(gen, VM_OPCODE_ADDR, local->offset, dst);
     _imm(gen, (uint32_t) words * WORD_BYTES, offset);
     _imm(gen, 0, zero);
     _imm(gen, WORD_BYTES, step);
-    char *loop = _label(gen);
+    label_t *loop = _label(gen);
     _place(gen, loop);
-    _binary(gen, "sub", offset, step, offset);
-    _binary(gen, "owat", dst, offset, zero);
+    _binary(gen, VM_OPCODE_SUB, offset, step, offset);
+    _binary(gen, VM_OPCODE_OWAT, dst, offset, zero);
     _branch(gen, offset, true, loop);
 }
 
-static const char *_binary_opcode(node_t *node, int words)
+static uint32_t _binary_opcode(node_t *node, int words)
 {
     bool wide = words == 2;
     bool is_unsigned = node->lhs->ty->is_unsigned;
     switch (node->kind) {
     case NODE_ADD:
-        return wide ? "addl" : "add";
+        return wide ? VM_OPCODE_ADDL : VM_OPCODE_ADD;
     case NODE_SUB:
-        return wide ? "subl" : "sub";
+        return wide ? VM_OPCODE_SUBL : VM_OPCODE_SUB;
     case NODE_MUL:
-        return wide ? "mull" : "mul";
+        return wide ? VM_OPCODE_MULL : VM_OPCODE_MUL;
     case NODE_DIV:
         if (wide)
-            return is_unsigned ? "divul" : "divl";
-        return is_unsigned ? "divu" : "divi";
+            return is_unsigned ? VM_OPCODE_DIVUL : VM_OPCODE_DIVL;
+        return is_unsigned ? VM_OPCODE_DIVU : VM_OPCODE_DIVI;
     case NODE_MOD:
         if (wide)
-            return is_unsigned ? "modul" : "modl";
-        return is_unsigned ? "modu" : "modi";
+            return is_unsigned ? VM_OPCODE_MODUL : VM_OPCODE_MODL;
+        return is_unsigned ? VM_OPCODE_MODU : VM_OPCODE_MODI;
     case NODE_BITAND:
-        return wide ? "andl" : "and";
+        return wide ? VM_OPCODE_ANDL : VM_OPCODE_AND;
     case NODE_BITOR:
-        return wide ? "orl" : "or";
+        return wide ? VM_OPCODE_ORL : VM_OPCODE_OR;
     case NODE_BITXOR:
-        return wide ? "xorl" : "xor";
+        return wide ? VM_OPCODE_XORL : VM_OPCODE_XOR;
     case NODE_SHL:
-        return wide ? "shll" : "shl";
+        return wide ? VM_OPCODE_SHLL : VM_OPCODE_SHL;
     case NODE_SHR:
-        return wide ? "shrl" : "shr";
+        return wide ? VM_OPCODE_SHRL : VM_OPCODE_SHR;
     case NODE_EQ:
-        return "eq";
+        return VM_OPCODE_EQ;
     case NODE_NE:
-        return "ne";
+        return VM_OPCODE_NE;
     case NODE_LT:
         if (wide)
-            return is_unsigned ? "ltul" : "ltl";
-        return is_unsigned ? "ltu" : "lti";
+            return is_unsigned ? VM_OPCODE_LTUL : VM_OPCODE_LTL;
+        return is_unsigned ? VM_OPCODE_LTU : VM_OPCODE_LTI;
     case NODE_LE:
         if (wide)
-            return is_unsigned ? "lteul" : "ltel";
-        return is_unsigned ? "lteu" : "ltei";
+            return is_unsigned ? VM_OPCODE_LTEUL : VM_OPCODE_LTEL;
+        return is_unsigned ? VM_OPCODE_LTEU : VM_OPCODE_LTEI;
     default:
         UNREACHABLE();
     }
@@ -299,15 +352,15 @@ static void _binary_expr(codegen_t *gen, node_t *node, int dst)
     _expr(gen, node->lhs, dst);
     _expr(gen, node->rhs, rhs);
 
-    const char *op = _binary_opcode(node, words);
+    uint32_t op = _binary_opcode(node, words);
     if (node->kind == NODE_SHR && !node->lhs->ty->is_unsigned) {
         int sign = rhs + 1;
         int zero = sign + 1;
-        const char *xor = words == 2 ? "xorl" : "xor";
+        uint32_t xor = words == 2 ? VM_OPCODE_XORL : VM_OPCODE_XOR;
         _reserve(gen, zero);
         _imm(gen, 0, zero);
-        _binary(gen, "lti", dst + words - 1, zero, sign);
-        _binary(gen, "sub", zero, sign, sign);
+        _binary(gen, VM_OPCODE_LTI, dst + words - 1, zero, sign);
+        _binary(gen, VM_OPCODE_SUB, zero, sign, sign);
         if (words == 2)
             _move(gen, sign, zero, 1);
         _binary(gen, xor, dst, sign, dst);
@@ -316,8 +369,8 @@ static void _binary_expr(codegen_t *gen, node_t *node, int dst)
         return;
     }
     if (words == 2 && (node->kind == NODE_EQ || node->kind == NODE_NE)) {
-        _binary(gen, "xorl", dst, rhs, dst);
-        _binary(gen, "or", dst, dst + 1, dst);
+        _binary(gen, VM_OPCODE_XORL, dst, rhs, dst);
+        _binary(gen, VM_OPCODE_OR, dst, dst + 1, dst);
         _imm(gen, 0, rhs);
     }
     _binary(gen, op, dst, rhs, dst);
@@ -336,9 +389,13 @@ static void _call(codegen_t *gen, node_t *node, int dst)
         _expr(gen, arg, reg);
         reg += _words(arg->ty);
     }
-    char *symbol = _function_name(callee->var->name);
-    fprintf(gen->out, "    call %s, r%d\n", symbol, base);
-    free(symbol);
+    vm_emit_block_t *target = hashmap_get(gen->functions, callee->var->name);
+    if (!target)
+        error_tok(callee->tok, "undefined function: %s", callee->var->name);
+    _word(gen, VM_OPCODE_CALL);
+    if (!push_vm_address(gen->app, gen->function, target))
+        error("out of memory emitting ORBIT bytecode");
+    _word(gen, base);
     if (node->ty->kind != TYPE_VOID)
         _move(gen, base, dst, _words(node->ty));
 }
@@ -402,17 +459,17 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
         _expr(gen, node->lhs, dst);
         _reserve(gen, dst + 2 * words - 1);
         _constant(gen, 0, dst + words, words);
-        _binary(gen, words == 2 ? "subl" : "sub", dst + words, dst, dst);
+        _binary(gen, words == 2 ? VM_OPCODE_SUBL : VM_OPCODE_SUB, dst + words, dst, dst);
         return;
     case NODE_NOT:
         _truth(gen, node->lhs, dst);
         _reserve(gen, dst + 1);
         _imm(gen, 0, dst + 1);
-        _binary(gen, "eq", dst, dst + 1, dst);
+        _binary(gen, VM_OPCODE_EQ, dst, dst + 1, dst);
         return;
     case NODE_BITNOT:
         _expr(gen, node->lhs, dst);
-        fprintf(gen->out, "    %s r%d, r%d\n", words == 2 ? "notl" : "not", dst, dst);
+        _unary(gen, words == 2 ? VM_OPCODE_NOTL : VM_OPCODE_NOT, dst, dst);
         return;
     case NODE_FUNCALL:
         _call(gen, node, dst);
@@ -420,8 +477,8 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
     case NODE_LOGAND:
     case NODE_LOGOR: {
         bool is_or = node->kind == NODE_LOGOR;
-        char *short_circuit = _label(gen);
-        char *end = _label(gen);
+        label_t *short_circuit = _label(gen);
+        label_t *end = _label(gen);
         _truth(gen, node->lhs, dst);
         _branch(gen, dst, is_or, short_circuit);
         _truth(gen, node->rhs, dst);
@@ -434,8 +491,8 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
         return;
     }
     case NODE_COND: {
-        char *otherwise = _label(gen);
-        char *end = _label(gen);
+        label_t *otherwise = _label(gen);
+        label_t *end = _label(gen);
         _truth(gen, node->cond, dst);
         _branch(gen, dst, false, otherwise);
         _expr(gen, node->then, dst);
@@ -483,11 +540,11 @@ static void _stmt(codegen_t *gen, node_t *node)
             if (gen->return_words)
                 _move(gen, tmp, 0, gen->return_words);
         }
-        fprintf(gen->out, "    ret\n");
+        _word(gen, VM_OPCODE_RET);
         return;
     case NODE_IF: {
-        char *otherwise = _label(gen);
-        char *end = node->els ? _label(gen) : otherwise;
+        label_t *otherwise = _label(gen);
+        label_t *end = node->els ? _label(gen) : otherwise;
         _truth(gen, node->cond, tmp);
         _branch(gen, tmp, false, otherwise);
         _stmt(gen, node->then);
@@ -501,9 +558,9 @@ static void _stmt(codegen_t *gen, node_t *node)
     }
     case NODE_FOR:
     case NODE_DO: {
-        char *start = _label(gen);
-        char *cont = _source_label(node->cont_label);
-        char *end = _source_label(node->brk_label);
+        label_t *start = _label(gen);
+        label_t *cont = _source_label(gen, node->cont_label);
+        label_t *end = _source_label(gen, node->brk_label);
         if (node->init)
             _stmt(gen, node->init);
         _place(gen, start);
@@ -525,10 +582,10 @@ static void _stmt(codegen_t *gen, node_t *node)
         return;
     }
     case NODE_GOTO:
-        _jump(gen, _source_label(node->unique_label));
+        _jump(gen, _source_label(gen, node->unique_label));
         return;
     case NODE_LABEL:
-        _place(gen, _source_label(node->unique_label));
+        _place(gen, _source_label(gen, node->unique_label));
         _stmt(gen, node->lhs);
         return;
     default:
@@ -536,20 +593,7 @@ static void _stmt(codegen_t *gen, node_t *node)
     }
 }
 
-static char *_function_name(const char *name)
-{
-    char *symbol = calloc(strlen(name) * 3 + sizeof("occ_"), 1);
-    char *p = stpcpy(symbol, "occ_");
-    for (const unsigned char *c = (const unsigned char *) name; *c; c++) {
-        if (isalnum(*c))
-            *p++ = *c;
-        else
-            p += sprintf(p, "_%02x", *c);
-    }
-    return symbol;
-}
-
-static void _function(obj_t *fn, FILE *out)
+static void _function(obj_t *fn, vm_emitter_t *app, hash_map_t *functions)
 {
     type_t *result = fn->ty->return_ty;
     if (!_is_scalar(result) && result->kind != TYPE_VOID)
@@ -580,13 +624,15 @@ static void _function(obj_t *fn, FILE *out)
         next_reg += _object_words(local->ty);
     }
 
-    char *body;
-    size_t size;
-    FILE *stream = open_memstream(&body, &size);
-    if (!stream)
-        error("cannot create function output: %s", strerror(errno));
-    codegen_t gen
-        = {.out = stream, .first_temp = next_reg, .regs = next_reg, .return_words = return_words};
+    vm_emit_block_t *function = hashmap_get(functions, fn->name);
+    codegen_t gen = {
+        .app = app,
+        .function = function,
+        .functions = functions,
+        .first_temp = next_reg,
+        .regs = next_reg,
+        .return_words = return_words,
+    };
 
     int incoming = 0;
     for (obj_t *param = fn->params; param; param = param->next) {
@@ -598,25 +644,38 @@ static void _function(obj_t *fn, FILE *out)
     _stmt(&gen, fn->body);
     if (is_main && return_words)
         _constant(&gen, 0, 0, return_words);
-    fprintf(stream, "    ret\n");
-    if (fclose(stream))
-        error("cannot finish function output: %s", strerror(errno));
+    _word(&gen, VM_OPCODE_RET);
 
-    char *symbol = _function_name(fn->name);
-    fprintf(out, "\n.func %s, args=%d, regs=%d, returns=%d\n", symbol, args, gen.regs, return_words);
-    fwrite(body, 1, size, out);
-    fputs(".end\n", out);
-    free(symbol);
-    free(body);
+    for (branch_fixup_t *fixup = gen.fixups; fixup; fixup = fixup->next) {
+        if (!fixup->label->target || !*fixup->label->target)
+            UNREACHABLE();
+        fixup->operand->data.address.address = *fixup->label->target;
+    }
+    free(gen.labels.buckets);
+    function->data.function.args = args;
+    function->data.function.regs = gen.regs;
+    function->data.function.return_size = return_words;
 }
 
-void codegen(obj_t *prog, FILE *out)
+void codegen(obj_t *prog, vm_emitter_t *app)
 {
-    for (obj_t *fn = prog; fn; fn = fn->next)
-        if (fn->is_function && fn->is_definition && !strcmp(fn->name, "main"))
-            fputs(".entry occ_main\n", out);
+    hash_map_t functions = {};
+    for (obj_t *fn = prog; fn; fn = fn->next) {
+        if (!fn->is_function || !fn->is_definition || !fn->is_live)
+            continue;
+        vm_emit_block_t *function = new_vm_function(app, fn->name, 0, 0, 0);
+        if (!function)
+            error("out of memory emitting ORBIT bytecode");
+        hashmap_put(&functions, fn->name, function);
+        if (!strcmp(fn->name, "main"))
+            set_entry_point(app, function);
+    }
+
+    if (!app->header->data.header.entrypoint)
+        error("ORBIT package requires a definition of main");
 
     for (obj_t *fn = prog; fn; fn = fn->next)
         if (fn->is_function && fn->is_definition && fn->is_live)
-            _function(fn, out);
+            _function(fn, app, &functions);
+    free(functions.buckets);
 }

@@ -1,13 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
-#include <oasm.h>
 #include <sys/wait.h>
 
 #include "libtest.h"
 #include "utils.h"
 
-static int _run_occ(char *args[], bool capture_diagnostics, char **output)
+static int _run_occ(char *args[], bool capture_diagnostics, char **output, size_t *output_size)
 {
     char *occ = getenv("OCC_TEST_BIN");
     assert(occ);
@@ -31,11 +30,18 @@ static int _run_occ(char *args[], bool capture_diagnostics, char **output)
 
     FILE *stream = fdopen(fds[0], "r");
     assert(stream);
-    *output = NULL;
-    size_t capacity = 0;
-    ssize_t length = getdelim(output, &capacity, '\0', stream);
+    size_t size;
+    FILE *capture = open_memstream(output, &size);
+    assert(capture);
+    unsigned char buffer[4096];
+    size_t count;
+    while ((count = fread(buffer, 1, sizeof(buffer), stream)) != 0)
+        assert(fwrite(buffer, 1, count, capture) == count);
     bool read_failed = ferror(stream);
     assert(fclose(stream) == 0);
+    assert(fclose(capture) == 0);
+    if (output_size)
+        *output_size = size;
 
     int status;
     pid_t waited;
@@ -44,57 +50,14 @@ static int _run_occ(char *args[], bool capture_diagnostics, char **output)
     } while (waited == -1 && errno == EINTR);
     assert(waited == child && WIFEXITED(status));
     assert(!read_failed);
-    if (length == -1) {
-        free(*output);
-        *output = strdup("");
-        assert(*output);
-    }
     return WEXITSTATUS(status);
 }
 
-static void _check_oasm(const char *source, oasm_status_t status)
+static void _check_package(const char *source, const char *program, size_t size, uint32_t expected)
 {
-    if (status.status != OASM_OK)
-        fprintf(stderr, "%s:%zu:%zu: %s\n", source, status.line, status.column, status.message);
-    assert(status.status == OASM_OK);
-}
-
-static void _check_return(char *source, uint32_t expected)
-{
-    char *assembly;
-    char *args[] = {NULL, "-S", "-o", "-", "-Iinclude", "-Itest/codegen/language", source, NULL};
-    assert(_run_occ(args, false, &assembly) == 0);
-
-    oasm_context_t context = oasm_context_init_from_string(assembly);
-    _check_oasm(source, oasm_parse(&context));
-    vm_emitter_t app;
-    _check_oasm(source, assembler_build(&context, &app));
-
-    size_t capacity = 4096;
-    unsigned char *program = malloc(capacity);
-    assert(program);
-    while (!app.is_done) {
-        size_t offset = app.offset;
-        if (offset == capacity) {
-            assert(capacity <= UINT32_MAX / 2);
-            capacity *= 2;
-            unsigned char *larger = realloc(program, capacity);
-            assert(larger);
-            program = larger;
-        }
-        size_t written;
-        assert(emit_vm_bytecode(&app, program + offset, capacity - offset, &written));
-        assert(written > 0);
-    }
-
-    size_t size = app.offset;
-    free_vm_emitter(&app);
-    oasm_context_deinit(&context);
-    free(assembly);
-
+    assert(size <= UINT32_MAX);
     vm_task_t task;
     _run((const uint32_t *) program, (uint32_t) size, &task);
-    free(program);
     assert(task.current_instruction < task.program_size);
     uint32_t opcode = task.program[task.current_instruction / sizeof(uint32_t)];
     uint32_t result = task.locals[0];
@@ -111,6 +74,16 @@ static void _check_return(char *source, uint32_t expected)
             result,
             opcode);
     assert(opcode == VM_OPCODE_RET && result == expected);
+}
+
+static void _check_return(char *source, uint32_t expected)
+{
+    char *program;
+    size_t size;
+    char *args[] = {NULL, "-o", "-", "-Iinclude", "-Itest/codegen/language", source, NULL};
+    assert(_run_occ(args, false, &program, &size) == 0);
+    _check_package(source, program, size, expected);
+    free(program);
 }
 
 TEST("Integer arithmetic and control flow")
@@ -132,7 +105,7 @@ TEST("Hash map")
 {
     char *output;
     char *args[] = {NULL, "-hashmap-test", NULL};
-    int status = _run_occ(args, true, &output);
+    int status = _run_occ(args, true, &output, NULL);
     if (status)
         fputs(output, stderr);
     free(output);
@@ -142,14 +115,18 @@ TEST("Hash map")
 TEST("Diagnostic for unsupported floating-point expressions")
 {
     char *output;
-    char *args[] = {NULL, "-S", "-o", "-", "test/codegen/unsupported.c", NULL};
-    int status = _run_occ(args, true, &output);
+    size_t size;
+    char *args[] = {NULL, "-o", "-", "test/codegen/unsupported.c", NULL};
+    assert(_run_occ(args, false, &output, &size) == 1);
+    free(output);
+    assert(size == 0);
+
+    int status = _run_occ(args, true, &output, NULL);
     bool diagnosed = strstr(output, "unsupported expression type") != NULL;
-    bool generated = strstr(output, ".entry ") || strstr(output, ".func ");
-    if (status != 1 || !diagnosed || generated)
+    if (status != 1 || !diagnosed)
         fputs(output, stderr);
     free(output);
-    assert(status == 1 && diagnosed && !generated);
+    assert(status == 1 && diagnosed);
 }
 
 #define LANGUAGE_TEST(description, entry) \
@@ -198,7 +175,7 @@ LANGUAGE_TEST("Pragma once", pragma_once)
 static void _expect_occ_output(char *args[], int expected_status, const char *expected)
 {
     char *output;
-    int status = _run_occ(args, true, &output);
+    int status = _run_occ(args, true, &output, NULL);
     bool found = strstr(output, expected) != NULL;
     if (status != expected_status || !found)
         fprintf(
@@ -214,7 +191,7 @@ static void _expect_occ_output(char *args[], int expected_status, const char *ex
 
 TEST("Driver help")
 {
-    _expect_occ_output((char *[]){NULL, "--help", NULL}, 0, "occ [-S | -E | -M]");
+    _expect_occ_output((char *[]){NULL, "--help", NULL}, 0, "occ [-E | -M]");
 }
 
 TEST("Preprocessor include paths and include_next")
@@ -324,14 +301,11 @@ TEST("Make dependency target overrides")
     _expect_occ_output(quoted, 0, "alpha\\ beta:");
 }
 
-TEST("Assembly output and transitive inline function emission")
+TEST("Bytecode output and transitive inline function emission")
 {
     char *args[]
         = {NULL,
-           "-S",
            "-o-",
-           "-x",
-           "assembler",
            "-x",
            "none",
            "-O",
@@ -340,13 +314,33 @@ TEST("Assembly output and transitive inline function emission")
            "-ffreestanding",
            DRIVER_DIR "inline.c",
            NULL};
-    char *output;
-    assert(_run_occ(args, true, &output) == 0);
-    assert(strstr(output, ".entry occ_main\n"));
-    assert(strstr(output, ".func occ_live,"));
-    assert(strstr(output, ".func occ_helper,"));
-    assert(!strstr(output, ".func occ_dead,"));
-    assert(!strstr(output, ".func occ_unused,"));
-    free(output);
-    _check_return(DRIVER_DIR "inline.c", 42);
+    char *program;
+    size_t size;
+    assert(_run_occ(args, false, &program, &size) == 0);
+    _check_package(DRIVER_DIR "inline.c", program, size, 42);
+
+    vm_header_t header;
+    memcpy(&header, program, sizeof(header));
+    unsigned int function_count = 0;
+    for (size_t offset = sizeof(header) + header.constants_size; offset < size;) {
+        vm_func_header_t function;
+        memcpy(&function, program + offset, sizeof(function));
+        offset += sizeof(function) + function.code_size;
+        function_count++;
+    }
+    free(program);
+    assert(function_count == 3);
+}
+
+TEST("Assembly generation is unavailable")
+{
+    _expect_occ_output((char *[]){NULL, "-S", DRIVER_DIR "inline.c", NULL}, 1, "unknown argument: -S");
+}
+
+TEST("Diagnose an undefined function before writing bytecode")
+{
+    _expect_occ_output(
+        (char *[]){NULL, "-o", "-", DRIVER_DIR "unresolved.c", NULL},
+        1,
+        "undefined function: missing");
 }

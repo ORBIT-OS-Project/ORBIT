@@ -8,7 +8,6 @@
 typedef enum {
     FILE_NONE,
     FILE_C,
-    FILE_ASM,
 } file_type_t;
 
 string_array_t include_paths;
@@ -20,7 +19,6 @@ static bool _opt_m;
 static bool _opt_md;
 static bool _opt_mmd;
 static bool _opt_mp;
-static bool _opt_s;
 static bool _opt_c;
 static bool _opt_cc1;
 static bool _opt_hash_hash_hash;
@@ -34,11 +32,10 @@ char *base_file;
 static char *_output_file;
 
 static string_array_t _input_paths;
-static string_array_t _tmpfiles;
 
 static void _usage(int status)
 {
-    fprintf(stderr, "occ [-S | -E | -M] [-o path] input\n");
+    fprintf(stderr, "occ [-E | -M] [-o path] input\n");
     exit(status);
 }
 
@@ -85,8 +82,6 @@ static file_type_t _parse_opt_x(char *s)
 {
     if (!strcmp(s, "c"))
         return FILE_C;
-    if (!strcmp(s, "assembler"))
-        return FILE_ASM;
     if (!strcmp(s, "none"))
         return FILE_NONE;
     error("<command line>: unknown argument for -x: %s", s);
@@ -151,11 +146,6 @@ static void _parse_args(int argc, char **argv)
 
         if (!strncmp(argv[i], "-o", 2)) {
             _opt_o = argv[i] + 2;
-            continue;
-        }
-
-        if (!strcmp(argv[i], "-S")) {
-            _opt_s = true;
             continue;
         }
 
@@ -311,7 +301,7 @@ static FILE *_open_file(char *path)
     if (!path || strcmp(path, "-") == 0)
         return stdout;
 
-    FILE *out = fopen(path, "w");
+    FILE *out = fopen(path, "wb");
     if (!out)
         error("cannot open output file: %s: %s", path, strerror(errno));
     return out;
@@ -331,24 +321,6 @@ static char *_replace_extn(char *tmpl, char *extn)
     if (dot)
         *dot = '\0';
     return format("%s%s", filename, extn);
-}
-
-static void _cleanup(void)
-{
-    for (int i = 0; i < _tmpfiles.len; i++)
-        unlink(_tmpfiles.data[i]);
-}
-
-static char *_create_tmpfile(void)
-{
-    char *path = strdup("/tmp/occ-XXXXXX");
-    int fd = mkstemp(path);
-    if (fd == -1)
-        error("mkstemp failed: %s", strerror(errno));
-    close(fd);
-
-    strarray_push(&_tmpfiles, path);
-    return path;
 }
 
 static void _run_subprocess(char **argv)
@@ -442,8 +414,7 @@ static void _print_dependencies(void)
     if (_opt_mt)
         fprintf(out, "%s:", _opt_mt);
     else {
-        char *target = _opt_md && _opt_o ? _opt_o
-                                         : _replace_extn(base_file, _opt_s ? ".oasm" : ".exe");
+        char *target = _opt_md && _opt_o ? _opt_o : _replace_extn(base_file, ".exe");
         fprintf(out, "%s:", _quote_makefile(target));
     }
 
@@ -523,25 +494,23 @@ static void _cc1(void)
 
     obj_t *prog = parse(tok);
 
-    char *buf;
-    size_t buflen;
-    FILE *output_buf = open_memstream(&buf, &buflen);
-
-    codegen(prog, output_buf);
-    fclose(output_buf);
+    vm_emitter_t app = {0};
+    if (!init_vm_emitter(&app, "app", "", 0, 0))
+        error("out of memory initializing ORBIT bytecode emitter");
+    codegen(prog, &app);
 
     FILE *out = _open_file(_output_file);
-    fwrite(buf, buflen, 1, out);
-    fclose(out);
-}
-
-static void _assemble(char *input, char *output)
-{
-    char *assembler = getenv("OASM");
-    if (!assembler || !*assembler)
-        assembler = "oasm";
-    char *cmd[] = {assembler, "-o", output, input, NULL};
-    _run_subprocess(cmd);
+    unsigned char buffer[4096];
+    while (!app.is_done) {
+        size_t written;
+        if (!emit_vm_bytecode(&app, buffer, sizeof(buffer), &written))
+            error("cannot emit ORBIT bytecode");
+        if (fwrite(buffer, 1, written, out) != written)
+            error("cannot write ORBIT package: %s", strerror(errno));
+    }
+    free_vm_emitter(&app);
+    if (fclose(out))
+        error("cannot write ORBIT package: %s", strerror(errno));
 }
 
 bool file_exists(char *path)
@@ -550,22 +519,14 @@ bool file_exists(char *path)
     return !stat(path, &st);
 }
 
-static file_type_t _get_file_type(char *filename)
+static void _check_input(char *filename)
 {
-    if (_opt_x != FILE_NONE)
-        return _opt_x;
-
-    if (_endswith(filename, ".c"))
-        return FILE_C;
-    if (_endswith(filename, ".oasm") || _endswith(filename, ".s"))
-        return FILE_ASM;
-
-    error("<command line>: unknown file extension: %s", filename);
+    if (_opt_x != FILE_C && !_endswith(filename, ".c"))
+        error("<command line>: unknown file extension: %s", filename);
 }
 
 int main(int argc, char **argv)
 {
-    atexit(_cleanup);
     init_macros();
     _parse_args(argc, argv);
 
@@ -576,39 +537,21 @@ int main(int argc, char **argv)
     }
 
     bool preprocess_only = _opt_e || _opt_m;
-    bool package = !preprocess_only && !_opt_s;
-    if (package && _opt_c)
-        error("ORBIT has no relocatable object output; use -S to emit OASM");
-    if (_input_paths.len > 1 && (package || _opt_o))
+    if (!preprocess_only && _opt_c)
+        error("ORBIT has no relocatable object output");
+    if (_input_paths.len > 1 && (!preprocess_only || _opt_o))
         error("this output mode requires a single input file");
-    if (package && _opt_o && !strcmp(_opt_o, "-"))
-        error("ORBIT package output requires a file path");
+    if (!preprocess_only && _opt_md && _opt_o && !strcmp(_opt_o, "-") && _opt_mf
+        && !strcmp(_opt_mf, "-"))
+        error("cannot write both bytecode and dependencies to standard output");
 
     for (int i = 0; i < _input_paths.len; i++) {
         char *input = _input_paths.data[i];
-        file_type_t type = _get_file_type(input);
-
-        if (preprocess_only) {
-            if (type != FILE_C)
-                error("preprocessing requires C input");
-            _run_cc1(argc, argv, input, NULL);
-            continue;
-        }
-
-        char *output = _opt_o ? _opt_o : _replace_extn(input, package ? ".exe" : ".oasm");
-        if (type == FILE_ASM) {
-            if (package)
-                _assemble(input, output);
-            continue;
-        }
-
-        if (package) {
-            char *assembly = _create_tmpfile();
-            _run_cc1(argc, argv, input, assembly);
-            _assemble(assembly, output);
-        } else {
-            _run_cc1(argc, argv, input, output);
-        }
+        _check_input(input);
+        char *output = NULL;
+        if (!preprocess_only)
+            output = _opt_o ? _opt_o : _replace_extn(input, ".exe");
+        _run_cc1(argc, argv, input, output);
     }
     return 0;
 }

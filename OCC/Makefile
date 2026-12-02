@@ -1,5 +1,4 @@
 SYSTEM_DIR ?= ../SYSTEM
-OASM_DIR ?= ../OASM
 LIBS_DIR ?= ../LIBS
 CFLAGS := -std=c11 -g -fno-common -Wall -Wno-switch -iquote include -I$(SYSTEM_DIR)/include
 BUILD_DIR ?= build
@@ -14,8 +13,6 @@ SYSTEM_OBJ := $(patsubst $(SYSTEM_DIR)/src/%.c,$(BUILD_DIR)/obj-system/%.o,$(SYS
 SYSTEM_LIB := $(BUILD_DIR)/lib/libsystem.a
 
 VM_RUNNER := $(BUILD_DIR)/codegen/runner
-OASM_SRC := $(wildcard $(OASM_DIR)/src/*.c)
-OASM_HEADER := $(OASM_DIR)/include/oasm.h
 
 all: $(OCC_BIN)
 
@@ -23,7 +20,7 @@ $(OCC_BIN): $(OBJ_FILES) $(SYSTEM_LIB)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/obj/%.o: src/%.c include/occ.h
+$(BUILD_DIR)/obj/%.o: src/%.c include/occ.h $(SYSTEM_DIR)/include/VM/emitter.h $(SYSTEM_DIR)/include/VM/vm.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -36,10 +33,10 @@ $(SYSTEM_LIB): $(SYSTEM_OBJ)
 	rm -f $@
 	$(AR) rcs $@ $^
 
-$(VM_RUNNER): test/codegen/runner.c $(OASM_SRC) $(OASM_HEADER) \
+$(VM_RUNNER): test/codegen/runner.c \
 		$(SYSTEM_DIR)/test/utils.h $(LIBS_DIR)/libtest.h $(SYSTEM_LIB)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -I$(OASM_DIR)/include -iquote $(SYSTEM_DIR)/test -iquote $(LIBS_DIR) \
+	$(CC) $(CFLAGS) -iquote $(SYSTEM_DIR)/test -iquote $(LIBS_DIR) \
 		$(filter %.c %.a,$^) -o $@ $(LDFLAGS)
 
 test: $(OCC_BIN) $(VM_RUNNER)
