@@ -4,6 +4,7 @@
  */
 
 #include "object.h"
+#include <oasm_fragment.h>
 
 enum { WORD_BYTES = 4, FRAME_ALIGN_WORDS = 2 };
 
@@ -551,6 +552,106 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
     }
 }
 
+static int _assemble(node_t *node, arena_t *arena)
+{
+    enum { MAX_REGS = (VM_HEAP_BASE - VM_STACK_BASE) / WORD_BYTES };
+    vm_emitter_t scratch = {0};
+    oasm_fragment_t fragment;
+    oasm_status_t status = oasm_assemble_fragment(node->asm_str, MAX_REGS, &scratch, &fragment);
+    if (status.status != OASM_OK)
+        error_tok(
+            node->tok, "inline assembly at %zu:%zu: %s", status.line, status.column, status.message);
+
+    vm_emit_block_t *end = fragment.end;
+    uint32_t offset = 0;
+    for (vm_emit_block_t *block = fragment.first; block; block = block->next) {
+        block->location = offset;
+        offset += block->type == VM_EMIT_DWORD ? 2 : 1;
+    }
+    node->asm_words = end->location;
+    if (!node->asm_words) {
+        free_vm_emitter(&scratch);
+        return 0;
+    }
+    node->asm_code = arena_alloc(arena, (size_t) node->asm_words * sizeof(uint32_t));
+    if (!node->asm_code)
+        error("out of memory emitting inline assembly");
+
+    int regs = 0;
+    vm_emit_block_t *block = fragment.first;
+    uint32_t *out = node->asm_code;
+    while (block != end) {
+        uint32_t opcode = block->data.word;
+        if (opcode == VM_OPCODE_CALLR || opcode == VM_OPCODE_JUMPR || opcode == VM_OPCODE_JITR)
+            error_tok(node->tok, "inline assembly cannot use indirect calls or jumps");
+        *out++ = opcode;
+        block = block->next;
+        for (const char *operand = object_operands(opcode); *operand; operand++) {
+            if (*operand == 'a') {
+                if (block->type != VM_EMIT_ADDRESS)
+                    error_tok(node->tok, "inline assembly jumps require a local label");
+                *out++ = block->data.address.address->location;
+            } else if (*operand == 'q') {
+                *out++ = (uint32_t) block->data.dword;
+                *out++ = (uint32_t) (block->data.dword >> 32);
+            } else {
+                uint32_t word = block->data.word;
+                if (*operand == 'r' || *operand == 'R')
+                    regs = MAX(regs, (int) word + (*operand == 'R' ? 2 : 1));
+                *out++ = word;
+            }
+            block = block->next;
+        }
+    }
+    free_vm_emitter(&scratch);
+    return regs;
+}
+
+static int _prepare_asm(node_t *node, arena_t *arena)
+{
+    if (!node)
+        return 0;
+    switch (node->kind) {
+    case NODE_ASM:
+        return _assemble(node, arena);
+    case NODE_BLOCK: {
+        int regs = 0;
+        for (node_t *item = node->body; item; item = item->next) {
+            int item_regs = _prepare_asm(item, arena);
+            regs = MAX(regs, item_regs);
+        }
+        return regs;
+    }
+    case NODE_IF: {
+        int then_regs = _prepare_asm(node->then, arena);
+        int else_regs = _prepare_asm(node->els, arena);
+        return MAX(then_regs, else_regs);
+    }
+    case NODE_FOR:
+    case NODE_DO:
+        return _prepare_asm(node->then, arena);
+    case NODE_LABEL:
+        return _prepare_asm(node->lhs, arena);
+    default:
+        return 0;
+    }
+}
+
+static void _emit_asm(codegen_t *gen, node_t *node)
+{
+    uint32_t base = gen->function->code_count;
+    for (uint32_t i = 0; i < node->asm_words;) {
+        uint32_t opcode = node->asm_code[i++];
+        _word(gen, opcode);
+        for (const char *operand = object_operands(opcode); *operand; operand++) {
+            uint32_t word = node->asm_code[i++];
+            _word(gen, *operand == 'a' ? base + word : word);
+            if (*operand == 'q')
+                _word(gen, node->asm_code[i++]);
+        }
+    }
+}
+
 static void _stmt(codegen_t *gen, node_t *node)
 {
     int tmp = gen->first_temp;
@@ -558,6 +659,9 @@ static void _stmt(codegen_t *gen, node_t *node)
     case NODE_BLOCK:
         for (node_t *item = node->body; item; item = item->next)
             _stmt(gen, item);
+        return;
+    case NODE_ASM:
+        _emit_asm(gen, node);
         return;
     case NODE_EXPR_STMT:
         _expr(gen, node->lhs, tmp);
@@ -654,7 +758,9 @@ static void _function(obj_t *fn, function_t *function)
     }
 
     int return_words = result->kind == TYPE_VOID ? 0 : _words(result);
-    int next_reg = MAX(args, return_words);
+    codegen_t gen = {.function = function, .return_words = return_words};
+    int asm_regs = _prepare_asm(fn->body, &gen.arena);
+    int next_reg = MAX(MAX(args, return_words), asm_regs);
     for (obj_t *local = fn->locals; local; local = local->next) {
         if (local == fn->alloca_bottom)
             continue;
@@ -665,12 +771,8 @@ static void _function(obj_t *fn, function_t *function)
         next_reg += _object_words(local->ty);
     }
 
-    codegen_t gen = {
-        .function = function,
-        .first_temp = next_reg,
-        .regs = next_reg,
-        .return_words = return_words,
-    };
+    gen.first_temp = next_reg;
+    gen.regs = next_reg;
 
     int incoming = 0;
     for (obj_t *param = fn->params; param; param = param->next) {

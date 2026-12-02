@@ -1436,8 +1436,13 @@ static node_t *_asm_stmt(token_t **rest, token_t *tok)
     tok = skip(tok, "(");
     if (tok->kind != TOKEN_STR || tok->ty->base->kind != TYPE_CHAR)
         error_tok(tok, "expected string literal");
+    if (strlen(tok->str) + 1 != (size_t) tok->ty->array_len)
+        error_tok(tok, "inline assembly contains a zero byte");
     node->asm_str = tok->str;
-    *rest = skip(tok->next, ")");
+    tok = tok->next;
+    if (equal(tok, ":"))
+        error_tok(tok, "extended inline assembly operands are unsupported");
+    *rest = skip(skip(tok, ")"), ";");
     return node;
 }
 
@@ -1602,7 +1607,7 @@ static node_t *_stmt(token_t **rest, token_t *tok)
         return node;
     }
 
-    if (equal(tok, "asm"))
+    if (equal(tok, "asm") || equal(tok, "__asm") || equal(tok, "__asm__"))
         return _asm_stmt(rest, tok);
 
     if (equal(tok, "goto")) {

@@ -613,9 +613,12 @@ static vm_emit_block_t *_label_target(const ast_t *function, vm_emit_block_t *co
 }
 
 static oasm_status_t _function_body(
-    const ast_program_t *program, vm_emitter_t *app, const ast_t *function)
+    const ast_program_t *program,
+    vm_emitter_t *app,
+    const ast_t *function,
+    vm_emit_block_t *code,
+    bool fragment)
 {
-    vm_emit_block_t *code = _block(program, app, function);
     vm_emit_block_t *slot, *target;
     oasm_status_t status;
 
@@ -631,13 +634,19 @@ static oasm_status_t _function_body(
             const ast_t *next = statement->next_sibling;
             while (next != NULL && next->type == AST_NODE_LABEL)
                 next = next->next_sibling;
-            if (next == NULL)
+            if (!fragment && next == NULL)
                 return oasm_error(statement->token, "label has no following instruction");
         } else {
             status = _instruction(program, app, function, code, statement);
             if (status.status != OASM_OK)
                 return status;
         }
+    }
+
+    if (fragment) {
+        status = _word(app, code, function, VM_OPCODE_RET);
+        if (status.status != OASM_OK)
+            return status;
     }
 
     slot = code->data.function.head;
@@ -658,6 +667,20 @@ static oasm_status_t _function_body(
         }
     }
     return oasm_ok();
+}
+
+oasm_status_t oasm_assemble_fragment(
+    const char *source, uint32_t regs, vm_emitter_t *app, oasm_fragment_t *fragment)
+{
+    oasm_context_t context = oasm_context_init_from_string(source);
+    ast_t function = {.type = AST_NODE_FUNC, .data.function.regs = regs};
+    vm_emit_block_t code = {.type = VM_EMIT_FUNCTION};
+    oasm_status_t status = oasm_parse_fragment(&context, &function);
+    if (status.status == OASM_OK)
+        status = _function_body(&context.program, app, &function, &code, true);
+    oasm_context_deinit(&context);
+    *fragment = (oasm_fragment_t){.first = code.data.function.head, .end = code.data.function.tail};
+    return status;
 }
 
 oasm_status_t assembler_build(const oasm_context_t *context, vm_emitter_t *app)
@@ -711,7 +734,7 @@ oasm_status_t assembler_build(const oasm_context_t *context, vm_emitter_t *app)
     for (const ast_t *node = program->first; node != NULL; node = node->next_sibling) {
         if (node->type != AST_NODE_FUNC)
             continue;
-        status = _function_body(program, app, node);
+        status = _function_body(program, app, node, _block(program, app, node), false);
         if (status.status != OASM_OK)
             goto done;
     }

@@ -22,6 +22,7 @@ $(OASM_BIN): $(OBJ_FILES) $(SYSTEM_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@
 
+$(OBJ_FILES): include/oasm.h include/oasm_fragment.h
 $(BUILD_DIR)/obj/src/assembler.o: $(SYSTEM_DIR)/include/VM/vm.h
 
 $(BUILD_DIR)/obj/%.o: %.c

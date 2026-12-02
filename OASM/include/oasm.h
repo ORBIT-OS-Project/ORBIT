@@ -8,6 +8,7 @@
 
 #include <CORE/memory.h>
 #include <VM/emitter.h>
+#include <oasm_fragment.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -115,16 +116,6 @@ typedef struct
     ast_t *first, *last;
 } ast_program_t;
 
-typedef struct
-{
-    enum {
-        OASM_OK = 0,
-        OASM_ERROR,
-    } status;
-    size_t line, column;
-    const char *message;
-} oasm_status_t;
-
 typedef struct oasm_context
 {
     lexer_t lexer;
@@ -142,6 +133,7 @@ lexer_t lexer_init_from_string(const char *source);
 lexer_t lexer_init_from_file(FILE *file);
 token_t lexer_next(lexer_t *lexer);
 oasm_status_t oasm_parse(oasm_context_t *context);
+oasm_status_t oasm_parse_fragment(oasm_context_t *context, ast_t *function);
 oasm_status_t assembler_build(const oasm_context_t *context, vm_emitter_t *app);
 
 #endif

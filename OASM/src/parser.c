@@ -262,11 +262,71 @@ static oasm_status_t _function_field(oasm_context_t *context, ast_t *function, u
     return _uint32(context, value);
 }
 
+static oasm_status_t _body(oasm_context_t *context, ast_t *function, bool fragment)
+{
+    token_t *current = &context->current;
+    ast_t *last_statement = NULL;
+    oasm_status_t status;
+    while (current->type != TOKEN_EOF) {
+        if (current->type == TOKEN_NEWLINE) {
+            status = _advance(context);
+            if (status.status != OASM_OK)
+                return status;
+            continue;
+        }
+        if (current->type == TOKEN_DOT) {
+            token_t dot = *current;
+            status = _advance(context);
+            if (status.status != OASM_OK)
+                return status;
+            if (current->type != TOKEN_IDENTIFIER)
+                return oasm_error(
+                    *current, fragment ? "expected a local label" : "expected a label or .end");
+            if (!fragment && strcmp(current->value, "end") == 0) {
+                status = _advance(context);
+                if (status.status != OASM_OK)
+                    return status;
+                return _finish_line(context);
+            }
+            ast_t *statement = _node(context, AST_NODE_LABEL, dot);
+            if (statement == NULL)
+                return oasm_error(*current, "out of memory");
+            statement->data.text = _copy(context, current->value);
+            if (statement->data.text == NULL)
+                return oasm_error(*current, "out of memory");
+            status = _advance(context);
+            if (status.status != OASM_OK)
+                return status;
+            status = _expect(context, TOKEN_COLON, "expected ':' after label");
+            if (status.status != OASM_OK)
+                return status;
+            _append_node(&function->data.function.body, &last_statement, statement);
+            if (fragment && current->type == TOKEN_EOF)
+                break;
+            if (current->type == TOKEN_NEWLINE) {
+                status = _advance(context);
+                if (status.status != OASM_OK)
+                    return status;
+                continue;
+            }
+            if (current->type != TOKEN_IDENTIFIER)
+                return oasm_error(*current, "expected an instruction after label");
+        }
+        if (current->type != TOKEN_IDENTIFIER)
+            return oasm_error(*current, "expected an instruction or label");
+        ast_t *statement;
+        status = _instruction(context, &statement);
+        if (status.status != OASM_OK)
+            return status;
+        _append_node(&function->data.function.body, &last_statement, statement);
+    }
+    return fragment ? oasm_ok() : oasm_error(*current, "expected .end before end of file");
+}
+
 static oasm_status_t _function(oasm_context_t *context, token_t directive, ast_t **out)
 {
     token_t *current = &context->current;
     ast_t *function = _node(context, AST_NODE_FUNC, directive);
-    ast_t *last_statement = NULL;
     unsigned int seen = 0;
     oasm_status_t status;
 
@@ -294,60 +354,18 @@ static oasm_status_t _function(oasm_context_t *context, token_t directive, ast_t
     if (status.status != OASM_OK)
         return status;
 
-    while (current->type != TOKEN_EOF) {
-        if (current->type == TOKEN_NEWLINE) {
-            status = _advance(context);
-            if (status.status != OASM_OK)
-                return status;
-            continue;
-        }
-        if (current->type == TOKEN_DOT) {
-            token_t dot = *current;
-            status = _advance(context);
-            if (status.status != OASM_OK)
-                return status;
-            if (current->type != TOKEN_IDENTIFIER)
-                return oasm_error(*current, "expected a label or .end");
-            if (strcmp(current->value, "end") == 0) {
-                status = _advance(context);
-                if (status.status != OASM_OK)
-                    return status;
-                status = _finish_line(context);
-                if (status.status == OASM_OK)
-                    *out = function;
-                return status;
-            }
-            ast_t *statement = _node(context, AST_NODE_LABEL, dot);
-            if (statement == NULL)
-                return oasm_error(*current, "out of memory");
-            statement->data.text = _copy(context, current->value);
-            if (statement->data.text == NULL)
-                return oasm_error(*current, "out of memory");
-            status = _advance(context);
-            if (status.status != OASM_OK)
-                return status;
-            status = _expect(context, TOKEN_COLON, "expected ':' after label");
-            if (status.status != OASM_OK)
-                return status;
-            _append_node(&function->data.function.body, &last_statement, statement);
-            if (current->type == TOKEN_NEWLINE) {
-                status = _advance(context);
-                if (status.status != OASM_OK)
-                    return status;
-                continue;
-            }
-            if (current->type != TOKEN_IDENTIFIER)
-                return oasm_error(*current, "expected an instruction after label");
-        }
-        if (current->type != TOKEN_IDENTIFIER)
-            return oasm_error(*current, "expected an instruction or label");
-        ast_t *statement;
-        status = _instruction(context, &statement);
-        if (status.status != OASM_OK)
-            return status;
-        _append_node(&function->data.function.body, &last_statement, statement);
-    }
-    return oasm_error(*current, "expected .end before end of file");
+    status = _body(context, function, false);
+    if (status.status == OASM_OK)
+        *out = function;
+    return status;
+}
+
+oasm_status_t oasm_parse_fragment(oasm_context_t *context, ast_t *function)
+{
+    oasm_status_t status = _advance(context);
+    if (status.status != OASM_OK)
+        return status;
+    return _body(context, function, true);
 }
 
 static oasm_status_t _declaration(oasm_context_t *context, ast_t **out)

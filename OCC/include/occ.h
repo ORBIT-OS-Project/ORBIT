@@ -249,6 +249,8 @@ struct _node
     long end;
 
     char *asm_str;
+    uint32_t *asm_code;
+    uint32_t asm_words;
 
     node_t *cas_addr;
     node_t *cas_old;

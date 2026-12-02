@@ -1,6 +1,7 @@
 SYSTEM_DIR ?= ../SYSTEM
+OASM_DIR ?= ../OASM
 LIBS_DIR ?= ../LIBS
-CFLAGS := -std=c11 -g -fno-common -Wall -Wno-switch -iquote include -I$(SYSTEM_DIR)/include
+CFLAGS := -std=c11 -g -fno-common -Wall -Wno-switch -iquote include -I$(SYSTEM_DIR)/include -I$(OASM_DIR)/include
 BUILD_DIR ?= build
 
 SRC_FILES := $(wildcard src/*.c)
@@ -12,15 +13,25 @@ SYSTEM_HEADERS := $(wildcard $(SYSTEM_DIR)/include/*/*.h) $(wildcard $(SYSTEM_DI
 SYSTEM_OBJ := $(patsubst $(SYSTEM_DIR)/src/%.c,$(BUILD_DIR)/obj-system/%.o,$(SYSTEM_SRC))
 SYSTEM_LIB := $(BUILD_DIR)/lib/libsystem.a
 
+OASM_SRC := $(wildcard $(OASM_DIR)/src/*.c)
+OASM_OBJ := $(patsubst $(OASM_DIR)/src/%.c,$(BUILD_DIR)/obj-oasm/%.o,$(OASM_SRC))
+OASM_HEADERS := $(wildcard $(OASM_DIR)/include/*.h)
+
 VM_RUNNER := $(BUILD_DIR)/codegen/runner
 
 all: $(OCC_BIN)
 
-$(OCC_BIN): $(OBJ_FILES) $(SYSTEM_LIB)
+$(OCC_BIN): $(OBJ_FILES) $(OASM_OBJ) $(SYSTEM_LIB)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/obj/%.o: src/%.c include/occ.h include/object.h $(SYSTEM_DIR)/include/VM/emitter.h $(SYSTEM_DIR)/include/VM/vm.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/obj/codegen.o: $(OASM_DIR)/include/oasm_fragment.h
+
+$(BUILD_DIR)/obj-oasm/%.o: $(OASM_DIR)/src/%.c $(OASM_HEADERS) $(SYSTEM_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 

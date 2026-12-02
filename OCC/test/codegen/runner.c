@@ -151,6 +151,7 @@ TEST("Diagnostic for unsupported floating-point expressions")
     }
 
 LANGUAGE_TEST("Alignment", alignment)
+LANGUAGE_TEST("Inline assembly, local labels, and register isolation", inline_asm)
 LANGUAGE_TEST("Integer operators", arithmetic)
 LANGUAGE_TEST("Packed and aligned type attributes", attributes)
 LANGUAGE_TEST("Bitfield layout", bitfield_layout)
@@ -519,4 +520,18 @@ TEST("Reject incompatible main parameter types")
         (char *[]){NULL, "-o", "-", DRIVER_DIR "bad_main_args.c", NULL},
         1,
         "ORBIT main must take no arguments or (int argc, char **argv)");
+}
+
+TEST("Diagnose unsupported inline assembly operands and targets")
+{
+    char *args[] = {NULL, "-o", "-", "-DBAD_JUMP", DRIVER_DIR "bad_asm.c", NULL};
+    _expect_occ_output(args, 1, "inline assembly jumps require a local label");
+    args[3] = "-DBAD_LABEL";
+    _expect_occ_output(args, 1, "undefined local label");
+    args[3] = "-DBAD_REGISTER";
+    _expect_occ_output(args, 1, "register index is out of range");
+    args[3] = "-DBAD_CONSTRAINT";
+    _expect_occ_output(args, 1, "extended inline assembly operands are unsupported");
+    args[3] = "-DBAD_OPCODE";
+    _expect_occ_output(args, 1, "unknown instruction");
 }
