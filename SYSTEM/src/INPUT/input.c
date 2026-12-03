@@ -14,6 +14,7 @@ static hal_lock_t _lock;
 
 typedef struct
 {
+    mem_allocator_t allocator;
     vm_task_t *reader;
     uint32_t head, count, event_size;
     uint8_t events[];
@@ -31,7 +32,8 @@ static core_status_t _resolve(
     return CORE_OK;
 }
 
-static core_status_t _read(_input_queue_t *queue, uint32_t capacity, void **out, uint32_t *size)
+static core_status_t _read(
+    core_rsrc_job_t *job, _input_queue_t *queue, uint32_t capacity, void **out, uint32_t *size)
 {
     uint32_t count = capacity / queue->event_size;
     if (!count)
@@ -40,7 +42,7 @@ static core_status_t _read(_input_queue_t *queue, uint32_t capacity, void **out,
         count = queue->count;
     if (!count)
         return CORE_OK;
-    uint8_t *bytes = core_malloc(count * queue->event_size);
+    uint8_t *bytes = core_rsrc_job_alloc(job, count * queue->event_size);
     if (!bytes)
         return CORE_ERROR_NO_MEMORY;
     for (uint32_t i = 0; i < count; ++i) {
@@ -87,14 +89,13 @@ static core_status_t _control(
 {
     _input_queue_t *queue = resource;
     core_status_t status;
-    (void) job;
     (void) context;
     hal_lock_acquire(&_lock);
     switch (op) {
     case INPUT_OP_READ:
         queue->reader = caller;
         status = input_size ? CORE_ERROR_INVALID_ARGUMENT
-                            : _read(queue, max_bytes, out_bytes, out_size);
+                            : _read(job, queue, max_bytes, out_bytes, out_size);
         break;
     case INPUT_OP_WRITE:
         status = _write(queue, input, input_size);
@@ -115,20 +116,26 @@ static void _task_exit(void *context, vm_task_t *task)
     hal_lock_release(&_lock);
 }
 
+static void _destroy(void *context)
+{
+    _input_queue_t *queue = context;
+    mem_free(queue->allocator, queue, sizeof(*queue) + QUEUE_CAPACITY * queue->event_size);
+}
+
 static core_status_t _mount(core_t *core, const char *path, uint32_t size)
 {
     static const core_rsrc_ops_t ops
-        = {.resolve = _resolve, .control = _control, .destroy = core_free, .task_exit = _task_exit};
+        = {.resolve = _resolve, .control = _control, .destroy = _destroy, .task_exit = _task_exit};
     _input_queue_t *queue;
     core_status_t status;
 
-    queue = core_malloc(sizeof(*queue) + QUEUE_CAPACITY * size);
+    queue = mem_alloc(core->allocator, sizeof(*queue) + QUEUE_CAPACITY * size);
     if (!queue)
         return CORE_ERROR_NO_MEMORY;
-    *queue = (_input_queue_t){.event_size = size};
+    *queue = (_input_queue_t){.allocator = core->allocator, .event_size = size};
     status = core_rsrc_mount(core, path, &ops, queue);
     if (status != CORE_OK)
-        core_free(queue);
+        _destroy(queue);
     return status;
 }
 
@@ -152,9 +159,7 @@ static bool _send(vm_task_t *client, core_rsrc_handle_t handle, const void *even
            .bytes = event,
            .byte_count = size};
     core_rsrc_result_t result;
-    bool ok = core_rsrc_call(client, &request, &result) == CORE_OK;
-    core_free(result.bytes);
-    return ok;
+    return core_rsrc_call(client, &request, &result, NULL) == CORE_OK;
 }
 
 bool input_send_key(vm_task_t *client, core_rsrc_handle_t keyboard, uint32_t key, bool pressed)

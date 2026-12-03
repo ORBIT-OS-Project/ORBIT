@@ -4,7 +4,7 @@
 
 TEST("EQ and NE store the comparison result")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 5, 18, 0),
@@ -25,7 +25,7 @@ TEST("EQ and NE store the comparison result")
 
 TEST("GTI and GTU distinguish signed and unsigned words")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 6, 23, 0),
@@ -49,7 +49,7 @@ TEST("GTI and GTU distinguish signed and unsigned words")
 
 TEST("GTF and LTF compare floats")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 6, 23, 0),
@@ -73,7 +73,7 @@ TEST("GTF and LTF compare floats")
 
 TEST("GTL and GTUL compare long values")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 6, 17, 0),
@@ -93,7 +93,7 @@ TEST("GTL and GTUL compare long values")
 
 TEST("GTD and LTD compare doubles")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 5, 17, 0),
@@ -112,7 +112,7 @@ TEST("GTD and LTD compare doubles")
 
 TEST("JIT jumps to the literal address B if A is nonzero")
 {
-    enum { MAIN = 8, TARGET = 22 };
+    enum { MAIN = 9, TARGET = 23 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 2, 10, 0),
@@ -130,12 +130,12 @@ TEST("JIT jumps to the literal address B if A is nonzero")
 
 TEST("JIT falls through when A is zero")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 2, 10, 0),
         INSTRUCTION2(VM_OPCODE_MOVIR, 0, 0),
-        INSTRUCTION2(VM_OPCODE_JIT, 0, BYTE_OFFSET(22)),
+        INSTRUCTION2(VM_OPCODE_JIT, 0, BYTE_OFFSET(23)),
         INSTRUCTION2(VM_OPCODE_MOVIR, 42, 1),
         INSTRUCTION0(VM_OPCODE_EXIT),
     };
@@ -167,18 +167,18 @@ TEST("RI and RR jumps cover all signed and unsigned comparisons")
     for (i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
         for (j = 0; j < sizeof(values) / sizeof(values[0]); j++) {
             uint32_t program[] = {
-                PROGRAM_HEADER(8),
+                PROGRAM_HEADER(9),
                 FUNCTION_HEADER(0, 3, 14, 0),
                 INSTRUCTION2(VM_OPCODE_MOVIR, 0, 0),
                 INSTRUCTION2(VM_OPCODE_MOVIR, 0, 1),
-                INSTRUCTION3(VM_OPCODE_JGERI, 0, 0, BYTE_OFFSET(26)),
+                INSTRUCTION3(VM_OPCODE_JGERI, 0, 0, BYTE_OFFSET(27)),
                 INSTRUCTION2(VM_OPCODE_MOVIR, 42, 2),
                 INSTRUCTION0(VM_OPCODE_EXIT),
             };
             vm_task_t task;
             int32_t a, b;
-            program[14] = values[i];
-            program[17] = values[j];
+            program[15] = values[i];
+            program[18] = values[j];
             memcpy(&a, &values[i], sizeof(a));
             memcpy(&b, &values[j], sizeof(b));
             {
@@ -194,9 +194,9 @@ TEST("RI and RR jumps cover all signed and unsigned comparisons")
                 };
                 for (k = 0; k < sizeof(_jump_pairs) / sizeof(_jump_pairs[0]); k++) {
                     for (mode = 0; mode < 2; mode++) {
-                        program[19] = _jump_pairs[k][mode];
-                        program[20] = mode && _jump_pairs[k][2] ? 1u : 0u;
-                        program[21] = mode == 0 ? values[j] : (_jump_pairs[k][2] ? 0u : 1u);
+                        program[20] = _jump_pairs[k][mode];
+                        program[21] = mode && _jump_pairs[k][2] ? 1u : 0u;
+                        program[22] = mode == 0 ? values[j] : (_jump_pairs[k][2] ? 0u : 1u);
                         _run(program, sizeof(program), &task);
                         assert(task.locals[0] == values[i]);
                         assert(task.locals[1] == values[j]);

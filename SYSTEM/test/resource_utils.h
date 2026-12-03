@@ -30,9 +30,8 @@ static inline core_status_t _open_path(
 {
     core_rsrc_request_t request = {.op = CORE_RSRC_OPEN, .path = path, .rights = rights};
     core_rsrc_result_t result;
-    core_status_t status = core_rsrc_call(task, &request, &result);
+    core_status_t status = core_rsrc_call(task, &request, &result, _scratch());
     *out_handle = result.handle;
-    core_free(result.bytes);
     return status;
 }
 
@@ -54,7 +53,7 @@ static inline core_status_t _control_handle(
            .byte_count = input_size,
            .max_bytes = max_bytes};
     core_rsrc_result_t result;
-    core_status_t status = core_rsrc_call(task, &request, &result);
+    core_status_t status = core_rsrc_call(task, &request, &result, _scratch());
     *out_bytes = result.bytes;
     *out_size = result.byte_count;
     return status;
@@ -64,8 +63,7 @@ static inline core_status_t _close_handle(vm_task_t *task, core_rsrc_handle_t ha
 {
     core_rsrc_request_t request = {.op = CORE_RSRC_CLOSE, .handle = handle};
     core_rsrc_result_t result;
-    core_status_t status = core_rsrc_call(task, &request, &result);
-    core_free(result.bytes);
+    core_status_t status = core_rsrc_call(task, &request, &result, _scratch());
     return status;
 }
 
@@ -73,7 +71,7 @@ static inline core_status_t _create_child(
     vm_task_t *task, const char *path, uint32_t kind, const char *name)
 {
     size_t name_size = strlen(name);
-    uint8_t *input = core_malloc(sizeof(kind) + name_size);
+    uint8_t *input = malloc(sizeof(kind) + name_size);
     core_rsrc_handle_t handle;
     void *result = NULL;
     uint32_t result_size = 0;
@@ -94,15 +92,14 @@ static inline core_status_t _create_child(
             &result_size);
         _close_handle(task, handle);
     }
-    core_free(result);
-    core_free(input);
+    free(input);
     return status;
 }
 
 static inline core_status_t _write_path(
     vm_task_t *task, const char *path, const void *buffer, uint32_t size)
 {
-    uint8_t *input = core_malloc(sizeof(uint64_t) + size);
+    uint8_t *input = malloc(sizeof(uint64_t) + size);
     uint64_t offset = 0;
     core_rsrc_handle_t handle;
     void *result = NULL;
@@ -124,8 +121,7 @@ static inline core_status_t _write_path(
             &result_size);
         _close_handle(task, handle);
     }
-    core_free(result);
-    core_free(input);
+    free(input);
     return status;
 }
 

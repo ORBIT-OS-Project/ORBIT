@@ -4,26 +4,44 @@
  */
 
 #include <oasm.h>
+#include <stdlib.h>
+
+static void *_host_proc(void *data, mem_mode_t mode, void *old, size_t old_size, size_t size)
+{
+    (void) data;
+    (void) old_size;
+    if (mode == MEM_FREE) {
+        free(old);
+        return NULL;
+    }
+    return realloc(old, size);
+}
+
+mem_allocator_t oasm_host_allocator(void)
+{
+    return (mem_allocator_t){.proc = _host_proc};
+}
+
+static oasm_context_t _context(lexer_t lexer)
+{
+    oasm_context_t context = {.lexer = lexer};
+    mem_arena_init(&context.arena, oasm_host_allocator());
+    return context;
+}
 
 oasm_context_t oasm_context_init_from_string(const char *source)
 {
-    return (oasm_context_t){
-        .lexer = lexer_init_from_string(source),
-        .arena = arena_init(),
-    };
+    return _context(lexer_init_from_string(source));
 }
 
 oasm_context_t oasm_context_init_from_file(FILE *file)
 {
-    return (oasm_context_t){
-        .lexer = lexer_init_from_file(file),
-        .arena = arena_init(),
-    };
+    return _context(lexer_init_from_file(file));
 }
 
 void oasm_context_deinit(oasm_context_t *context)
 {
-    arena_deinit(&context->arena);
+    mem_arena_deinit(&context->arena);
     *context = (oasm_context_t){0};
 }
 

@@ -10,10 +10,12 @@
 #include "../src/CORE/internal.h"
 
 #define BYTE_OFFSET(words) ((uint32_t) (words) * (uint32_t) sizeof(uint32_t))
-#define PROGRAM_HEADER(entry) VM_MAGIC, BYTE_OFFSET(entry), 0, 0, 1, 0, 0, 0
-#define PROGRAM_HEADER_GREGS(entry, gregs) VM_MAGIC, BYTE_OFFSET(entry), 0, 0, 1, 0, gregs, 0
+#define PROGRAM_HEADER(entry) VM_MAGIC, BYTE_OFFSET(entry), 0, 0, 1, 0, 0, 0, 0
+#define PROGRAM_HEADER_GREGS(entry, gregs) VM_MAGIC, BYTE_OFFSET(entry), 0, 0, 1, 0, gregs, 0, 0
 #define PROGRAM_HEADER_CONSTANTS(entry, constants) \
-    VM_MAGIC, BYTE_OFFSET(entry), 0, 0, 1, 0, 0, constants
+    VM_MAGIC, BYTE_OFFSET(entry), 0, 0, 1, 0, 0, constants, 0
+#define PROGRAM_HEADER_STACK(entry, stack_size) \
+    VM_MAGIC, BYTE_OFFSET(entry), 0, 0, 1, 0, 0, 0, stack_size
 #define FUNCTION_HEADER(args, regs, code, returns) 0, args, regs, BYTE_OFFSET(code), returns
 #define INSTRUCTION0(opcode) opcode
 #define INSTRUCTION1(opcode, op1) opcode, op1
@@ -23,20 +25,7 @@
 #define INSTRUCTION5(opcode, op1, op2, op3, op4, op5) opcode, op1, op2, op3, op4, op5
 #define INSTRUCTION6(opcode, op1, op2, op3, op4, op5, op6) opcode, op1, op2, op3, op4, op5, op6
 
-void *core_malloc(size_t size)
-{
-    return malloc(size);
-}
-
-void core_free(void *pointer)
-{
-    free(pointer);
-}
-
-void *core_realloc(void *pointer, size_t size)
-{
-    return realloc(pointer, size);
-}
+#define TEST_REGION_SIZE (64u * 1024u * 1024u)
 
 void hal_lock_acquire(hal_lock_t *lock)
 {
@@ -49,6 +38,26 @@ void hal_lock_release(hal_lock_t *lock)
     __sync_lock_release(lock);
 }
 
+static mem_buddy_t _buddy;
+
+mem_allocator_t _root(void)
+{
+    if (_buddy.regions == NULL) {
+        void *region = aligned_alloc(MEM_PAGE_SIZE, TEST_REGION_SIZE);
+        assert(region != NULL);
+        assert(mem_buddy_add_region(&_buddy, region, TEST_REGION_SIZE));
+    }
+    return mem_buddy_allocator(&_buddy);
+}
+
+mem_arena_t *_scratch(void)
+{
+    static mem_arena_t arena;
+    if (arena.parent.proc == NULL)
+        mem_arena_init(&arena, _root());
+    return &arena;
+}
+
 struct _hal_signal
 {
     bool pending;
@@ -59,7 +68,7 @@ static unsigned _blocked_waits;
 
 hal_signal_t *hal_signal_create(void)
 {
-    hal_signal_t *signal = core_malloc(sizeof(*signal));
+    hal_signal_t *signal = mem_alloc(_root(), sizeof(*signal));
     if (signal != NULL)
         signal->pending = false;
     return signal;
@@ -67,7 +76,7 @@ hal_signal_t *hal_signal_create(void)
 
 void hal_signal_destroy(hal_signal_t *signal)
 {
-    core_free(signal);
+    mem_free(_root(), signal, sizeof(*signal));
 }
 
 void hal_signal_raise(hal_signal_t *signal)
@@ -117,8 +126,7 @@ static void _prepare_context(hal_context_t *context)
 
 hal_context_t *hal_context_create(void (*entry)(void *), void *argument)
 {
-    hal_context_t *context = core_malloc(
-        sizeof(*context) + (entry != NULL ? TEST_CONTEXT_STACK_SIZE : 0));
+    hal_context_t *context = mem_alloc(_root(), sizeof(*context) + TEST_CONTEXT_STACK_SIZE);
     assert(context != NULL);
     context->entry = entry;
     context->argument = argument;
@@ -129,7 +137,7 @@ hal_context_t *hal_context_create(void (*entry)(void *), void *argument)
 
 void hal_context_destroy(hal_context_t *context)
 {
-    core_free(context);
+    mem_free(_root(), context, sizeof(*context) + TEST_CONTEXT_STACK_SIZE);
 }
 
 void hal_context_switch(hal_context_t *from, hal_context_t *to)
@@ -180,9 +188,9 @@ void _init_task(const uint32_t *program, uint32_t size, vm_task_t *task)
 {
     core_t *core;
 
-    core = core_malloc(sizeof(*core));
+    core = calloc(1, sizeof(*core));
     assert(core != NULL);
-    assert(core_init(core));
+    assert(core_init(core, _root()));
     assert(vm_init_task_from_memory(core, program, size, task));
 }
 
@@ -192,7 +200,7 @@ bool _loads(const uint32_t *program, uint32_t size)
     vm_task_t task;
     bool loaded;
 
-    assert(core_init(&core));
+    assert(core_init(&core, _root()));
     loaded = vm_init_task_from_memory(&core, program, size, &task);
     if (loaded)
         vm_destroy_task(&task);
@@ -211,5 +219,5 @@ void _destroy(vm_task_t *task)
     core_t *core = task->core;
     vm_destroy_task(task);
     core_deinit(core);
-    core_free(core);
+    free(core);
 }

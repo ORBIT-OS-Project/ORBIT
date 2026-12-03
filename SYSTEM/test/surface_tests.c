@@ -5,7 +5,7 @@
 TEST("Surface creation, description and close")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 1, 1, 0),
         INSTRUCTION0(VM_OPCODE_EXIT),
     };
@@ -47,11 +47,9 @@ TEST("Surface creation, description and close")
         _control_handle(&task, root, GUI_SURFACE_OP_CREATE, &info, sizeof(info), 32, &output, &size)
         == CORE_OK);
     assert(size == sizeof("/surface/0") - 1u && memcmp(output, "/surface/0", size) == 0);
-    core_free(output);
-    assert(core_rsrc_call(&task, &describe, &result) == CORE_OK);
+    assert(core_rsrc_call(&task, &describe, &result, _scratch()) == CORE_OK);
     assert(result.byte_count == sizeof(info));
     memcpy(&info, result.bytes, sizeof(info));
-    core_free(result.bytes);
     assert(info.width > 0 && info.height > 0 && (info.flags & GUI_SURFACE_RESIZABLE) != 0);
     assert(_open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EVENTS, &events) == CORE_OK);
     assert(_open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_OK);
@@ -73,7 +71,6 @@ TEST("Surface creation, description and close")
     assert(
         _control_handle(&task, root, GUI_SURFACE_OP_CREATE, &info, sizeof(info), 32, &output, &size)
         == CORE_OK);
-    core_free(output);
     assert(
         _open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_ERROR_NOT_FOUND);
     _destroy(&task);
@@ -100,7 +97,7 @@ static void _check_spawned_surface(void *context)
 TEST("A surface survives its creator until the last holder exits")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 1, 1, 0),
         INSTRUCTION0(VM_OPCODE_EXIT),
     };
@@ -120,7 +117,6 @@ TEST("A surface survives its creator until the last holder exits")
     assert(
         _control_handle(&task, root, GUI_SURFACE_OP_CREATE, &info, sizeof(info), 32, &output, &size)
         == CORE_OK);
-    core_free(output);
     assert(_open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_OK);
     _put_word(request, &offset, package);
     _put_word(request, &offset, 0);
@@ -145,17 +141,16 @@ static gui_surface_info_t _describe_surface(vm_task_t *task, const char *path)
     core_rsrc_result_t result;
     core_rsrc_request_t request
         = {.op = CORE_RSRC_DESCRIBE, .path = path, .max_bytes = sizeof(info)};
-    assert(core_rsrc_call(task, &request, &result) == CORE_OK);
+    assert(core_rsrc_call(task, &request, &result, _scratch()) == CORE_OK);
     assert(result.byte_count == sizeof(info));
     memcpy(&info, result.bytes, sizeof(info));
-    core_free(result.bytes);
     return info;
 }
 
 TEST("Surface presentation and compositor close requests are visible to the owner")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 1, 1, 0),
         INSTRUCTION0(VM_OPCODE_EXIT),
     };
@@ -174,7 +169,6 @@ TEST("Surface presentation and compositor close requests are visible to the owne
             _control_handle(
                 &task, root, GUI_SURFACE_OP_CREATE, &create, sizeof(create), 32, &output, &size)
             == CORE_OK);
-        core_free(output);
     }
 
     gfx_rect_t viewport = {5, 25, 100, 60};
@@ -244,7 +238,7 @@ static void _resolve_read(void)
 TEST("A waiting surface read wakes for close state or destruction")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 1, 1, 0),
         INSTRUCTION0(VM_OPCODE_EXIT),
     };
@@ -260,7 +254,6 @@ TEST("A waiting surface read wakes for close state or destruction")
         assert(
             _control_handle(&task, root, GUI_SURFACE_OP_CREATE, &info, sizeof(info), 32, &output, &size)
             == CORE_OK);
-        core_free(output);
         assert(
             _open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EVENTS, &_reading_handle) == CORE_OK);
         assert(
@@ -293,7 +286,6 @@ TEST("A waiting surface read wakes for close state or destruction")
             assert(
                 status == CORE_OK && size == sizeof(event)
                 && memcmp(output, &event, sizeof(event)) == 0);
-            core_free(output);
         }
         _destroy(&task);
     }
@@ -319,7 +311,7 @@ static core_status_t _poll_read(vm_task_t *task, core_rsrc_sub_t sub)
 static void _open_surface(vm_task_t *task, core_rsrc_handle_t *root, core_rsrc_handle_t *events)
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 1, 1, 0),
         INSTRUCTION0(VM_OPCODE_EXIT),
     };
@@ -332,7 +324,6 @@ static void _open_surface(vm_task_t *task, core_rsrc_handle_t *root, core_rsrc_h
     assert(
         _control_handle(task, *root, GUI_SURFACE_OP_CREATE, &info, sizeof(info), 32, &output, &size)
         == CORE_OK);
-    core_free(output);
     assert(_open_path(task, "/surface/0", GUI_SURFACE_RIGHT_EVENTS, events) == CORE_OK);
 }
 
@@ -353,9 +344,8 @@ TEST("A submitted surface read parks its worker until an event or task exit")
     _run_pending_workers();
     assert(!_blocks(&task));
     assert(_poll_read(&task, sub) == CORE_OK);
-    assert(core_rsrc_take(&task, sub, sizeof(state), &result) == CORE_OK);
+    assert(core_rsrc_take(&task, sub, sizeof(state), &result, _scratch()) == CORE_OK);
     assert(result.byte_count == sizeof(state) && memcmp(result.bytes, &state, sizeof(state)) == 0);
-    core_free(result.bytes);
 
     sub = _submit_read(&task, events);
     assert(_poll_read(&task, sub) == CORE_ERROR_BUSY);
@@ -378,7 +368,7 @@ TEST("Unmounting surfaces wakes readers and invalidates handles")
     gui_surface_unmount(task.core);
     _run_pending_workers();
     assert(_poll_read(&task, sub) == CORE_ERROR_BAD_HANDLE);
-    assert(core_rsrc_take(&task, sub, 0, &result) == CORE_OK);
+    assert(core_rsrc_take(&task, sub, 0, &result, _scratch()) == CORE_OK);
     assert(result.status == CORE_ERROR_BAD_HANDLE);
     assert(
         _control_handle(&task, root, GUI_SURFACE_OP_CREATE, &info, sizeof(info), 32, &output, &size)

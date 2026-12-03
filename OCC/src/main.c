@@ -41,7 +41,8 @@ static void _usage(int status)
     fprintf(stderr, "occ [-c | -E | -M] [-o path] input...\n");
     fprintf(
         stderr,
-        "    [--package-name name] [--package-author author] [--package-version major.minor]\n");
+        "    [--package-name name] [--package-author author] [--package-version major.minor]\n"
+        "    [--stack-size bytes]\n");
     exit(status);
 }
 
@@ -52,6 +53,7 @@ static bool _take_arg(char *arg)
         "--package-name",
         "--package-author",
         "--package-version",
+        "--stack-size",
         "-I",
         "-idirafter",
         "-include",
@@ -152,6 +154,18 @@ static void _parse_version(char *version)
         error("expected package version as MAJOR.MINOR");
 }
 
+static void _parse_stack_size(char *text)
+{
+    char *end;
+    if (*text < '0' || *text > '9')
+        error("expected stack size in bytes");
+    errno = 0;
+    unsigned long long size = strtoull(text, &end, 0);
+    if (errno || *end || size > VM_HEAP_BASE - VM_STACK_BASE || size % sizeof(uint32_t))
+        error("stack size must be a multiple of 4 that fits below the VM heap");
+    _package.stack_size = (uint32_t) size;
+}
+
 static void _parse_args(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++)
@@ -187,6 +201,11 @@ static void _parse_args(int argc, char **argv)
 
         if (!strcmp(argv[i], "--package-version")) {
             _parse_version(argv[++i]);
+            continue;
+        }
+
+        if (!strcmp(argv[i], "--stack-size")) {
+            _parse_stack_size(argv[++i]);
             continue;
         }
 

@@ -768,9 +768,9 @@ static void _paint(const _ogd_layout_t *layout, gfx_framebuffer_t *fb, uint32_t 
 }
 
 _ogd_box_t *ogd_document_layout(
-    const ogd_document_t *document, gfx_rect_t viewport, gfx_rect_t bounds)
+    mem_arena_t *arena, const ogd_document_t *document, gfx_rect_t viewport, gfx_rect_t bounds)
 {
-    _ogd_box_t *boxes = core_malloc(document->count * sizeof(*boxes));
+    _ogd_box_t *boxes = mem_arena_alloc(arena, document->count * sizeof(*boxes));
     if (boxes == NULL)
         return NULL;
     for (uint32_t i = document->count; i-- != 0;) {

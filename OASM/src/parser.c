@@ -28,7 +28,7 @@ static oasm_status_t _expect(oasm_context_t *context, token_type_t type, const c
 static char *_copy(oasm_context_t *context, const char *text)
 {
     size_t size = strlen(text) + 1;
-    char *copy = arena_alloc(&context->arena, size);
+    char *copy = mem_arena_alloc(&context->arena, size);
     if (copy != NULL)
         memcpy(copy, text, size);
     return copy;
@@ -36,7 +36,7 @@ static char *_copy(oasm_context_t *context, const char *text)
 
 static ast_t *_node(oasm_context_t *context, ast_node_type_t type, token_t token)
 {
-    ast_t *node = arena_alloc(&context->arena, sizeof(*node));
+    ast_t *node = mem_arena_alloc(&context->arena, sizeof(*node));
     if (node == NULL)
         return NULL;
     memset(node, 0, sizeof(*node));
@@ -166,7 +166,7 @@ static oasm_status_t _operand(oasm_context_t *context, ast_t **out)
         node->data.value = index;
     else if (negative) {
         size_t size = strlen(current->value) + 2;
-        node->data.text = arena_alloc(&context->arena, size);
+        node->data.text = mem_arena_alloc(&context->arena, size);
         if (node->data.text == NULL)
             return oasm_error(*current, "out of memory");
         node->data.text[0] = '-';
@@ -401,6 +401,8 @@ static oasm_status_t _declaration(oasm_context_t *context, ast_t **out)
         number = 1;
     else if (strcmp(current->value, "globals") == 0)
         number = 2;
+    else if (strcmp(current->value, "stack") == 0)
+        number = 3;
     else if (strcmp(current->value, "equ") == 0)
         type = AST_NODE_EQU;
     else if (strcmp(current->value, "const") == 0)
@@ -433,8 +435,8 @@ static oasm_status_t _declaration(oasm_context_t *context, ast_t **out)
         status = _uint32(context, &program->version.minor);
         if (status.status != OASM_OK)
             return status;
-    } else if (number == 2) {
-        status = _uint32(context, &program->globals);
+    } else if (number == 2 || number == 3) {
+        status = _uint32(context, number == 2 ? &program->globals : &program->stack_size);
         if (status.status != OASM_OK)
             return status;
     } else {

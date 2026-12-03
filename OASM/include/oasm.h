@@ -6,8 +6,8 @@
 #ifndef OASM_H
 #define OASM_H
 
-#include <CORE/memory.h>
 #include <VM/emitter.h>
+#include <libmemory.h>
 #include <oasm_fragment.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -113,13 +113,14 @@ typedef struct
         uint32_t major, minor;
     } version;
     uint32_t globals;
+    uint32_t stack_size;
     ast_t *first, *last;
 } ast_program_t;
 
 typedef struct oasm_context
 {
     lexer_t lexer;
-    arena_t arena;
+    mem_arena_t arena;
     ast_program_t program;
     token_t current;
 } oasm_context_t;

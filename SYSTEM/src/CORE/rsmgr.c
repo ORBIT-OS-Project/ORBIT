@@ -14,6 +14,7 @@ typedef struct _core_handle core_handle_t;
 struct _core_rsrc_mount
 {
     char *path;
+    mem_allocator_t allocator;
     core_rsrc_ops_t ops;
     void *context;
     uint32_t references;
@@ -30,7 +31,8 @@ struct _core_handle
     uint32_t rights;
     core_rsrc_kind_t kind;
     core_handle_t *next;
-    char path[];
+    core_rsrc_worker_t *worker;
+    char *path;
 };
 
 struct _core_rsrc_job
@@ -43,12 +45,16 @@ struct _core_rsrc_job
     core_rsrc_result_t result;
     bool cancelled;
     core_rsrc_job_t *next;
-    unsigned char data[];
+    mem_arena_t arena;
+    mem_arena_t *output;
 };
 
 struct _core_rsrc_worker
 {
     vm_task_t *task;
+    core_t *core;
+    mem_arena_t scratch;
+    mem_freelist_t strings;
     core_rsrc_job_t *subs_head;
     core_rsrc_job_t *subs_tail;
     core_rsrc_job_t *cursor;
@@ -138,6 +144,16 @@ uint32_t core_rsrc_job_rights(const core_rsrc_job_t *job)
     return job->request.rights;
 }
 
+void *core_rsrc_job_alloc(core_rsrc_job_t *job, size_t size)
+{
+    return size == 0 ? NULL : mem_arena_alloc(job->output, size);
+}
+
+mem_arena_t *core_rsrc_task_scratch(vm_task_t *task)
+{
+    return task != NULL && task->rsrc_worker != NULL ? &task->rsrc_worker->scratch : NULL;
+}
+
 bool core_rsrc_task_is_active(const vm_task_t *task)
 {
     return task->rsrc_worker != NULL
@@ -155,7 +171,7 @@ static void _release_mount(_core_rsrc_mount_t *mount)
     if (destroy) {
         if (mount->ops.destroy != NULL)
             mount->ops.destroy(mount->context);
-        core_free(mount);
+        mem_free(mount->allocator, mount, sizeof(*mount) + strlen(mount->path) + 1u);
     }
 }
 
@@ -175,10 +191,14 @@ static void _release_handle(core_handle_t *handle)
     release = --handle->references == 0;
     hal_lock_release(&_rsrc_lock);
     if (release) {
+        core_rsrc_worker_t *worker = handle->worker;
         if (handle->mount->ops.release != NULL)
             handle->mount->ops.release(handle->resource);
         _release_mount(handle->mount);
-        core_free(handle);
+        hal_lock_acquire(&_rsrc_lock);
+        mem_freelist_free(&worker->strings, handle->path);
+        mem_pool_free(&worker->core->rsrc_handles, handle);
+        hal_lock_release(&_rsrc_lock);
     }
 }
 
@@ -292,7 +312,12 @@ static core_handle_t *_retain_handle(core_rsrc_worker_t *worker, core_rsrc_handl
 }
 
 core_status_t core_rsrc_share_info(
-    vm_task_t *task, core_rsrc_handle_t id, char **out_path, uint32_t *rights, uint32_t *kind)
+    vm_task_t *task,
+    core_rsrc_handle_t id,
+    mem_arena_t *arena,
+    char **out_path,
+    uint32_t *rights,
+    uint32_t *kind)
 {
     size_t self_path_size = sizeof("/task/self") - 1u;
     core_handle_t *handle = _retain_handle(task->rsrc_worker, id);
@@ -302,7 +327,7 @@ core_status_t core_rsrc_share_info(
     if (strncmp(handle->path, "/task/self", self_path_size) != 0
         || (handle->path[self_path_size] != '\0' && handle->path[self_path_size] != '/')) {
         size_t size = strlen(handle->path) + 1u;
-        *out_path = core_malloc(size);
+        *out_path = mem_arena_alloc(arena, size);
         if (*out_path != NULL) {
             memcpy(*out_path, handle->path, size);
             *rights &= handle->rights;
@@ -340,17 +365,20 @@ static core_status_t _open_handle(
 {
     size_t path_size = strlen(path) + 1u;
     core_handle_t *handle;
-    if (path_size > SIZE_MAX - sizeof(*handle))
-        return CORE_ERROR_OUT_OF_RANGE;
-    handle = core_malloc(sizeof(*handle) + path_size);
-    if (handle == NULL)
-        return CORE_ERROR_NO_MEMORY;
+    char *copy;
     hal_lock_acquire(&_rsrc_lock);
     if (worker->next_handle == CORE_RSRC_INVALID) {
         hal_lock_release(&_rsrc_lock);
-        core_free(handle);
         return CORE_ERROR_OUT_OF_RANGE;
     }
+    handle = mem_pool_alloc(&worker->core->rsrc_handles);
+    copy = handle == NULL ? NULL : mem_freelist_alloc(&worker->strings, path_size);
+    if (copy == NULL) {
+        mem_pool_free(&worker->core->rsrc_handles, handle);
+        hal_lock_release(&_rsrc_lock);
+        return CORE_ERROR_NO_MEMORY;
+    }
+    memcpy(copy, path, path_size);
     *handle = (core_handle_t){
         .id = worker->next_handle++,
         .mount = mount,
@@ -358,8 +386,9 @@ static core_status_t _open_handle(
         .references = 1,
         .rights = rights,
         .kind = kind,
-        .next = worker->handles};
-    memcpy(handle->path, path, path_size);
+        .next = worker->handles,
+        .worker = worker,
+        .path = copy};
     worker->handles = handle;
     *out_handle = handle->id;
     hal_lock_release(&_rsrc_lock);
@@ -388,15 +417,14 @@ static core_status_t _dispatch(core_rsrc_job_t *job)
     case CORE_RSRC_DESCRIBE:
         rewritten = NULL;
         rights = UINT32_MAX;
-        status = core_task_rewrite(worker->task, request->path, &rewritten, &rights, &shared);
+        status = core_task_rewrite(
+            worker->task, request->path, job->output, &rewritten, &rights, &shared);
         if (status != CORE_OK)
             return status;
         path = rewritten != NULL ? rewritten : request->path;
         status = _resolve_mount(worker->task->core, worker->task, path, &mount, &resource, &kind);
-        if (status != CORE_OK) {
-            core_free(rewritten);
+        if (status != CORE_OK)
             return status;
-        }
         if ((request->op == CORE_RSRC_REQUEST || request->op == CORE_RSRC_OPEN)
             && (request->rights & ~rights) != 0)
             status = CORE_ERROR_PERMISSION_DENIED;
@@ -419,7 +447,6 @@ static core_status_t _dispatch(core_rsrc_job_t *job)
                 mount->ops.release(resource);
             _release_mount(mount);
         }
-        core_free(rewritten);
         return status;
     case CORE_RSRC_LIST:
     case CORE_RSRC_CONTROL:
@@ -482,7 +509,6 @@ static void _execute_job(core_rsrc_job_t *job)
     if (job->result.status == CORE_OK && job->result.byte_count > job->request.max_bytes)
         job->result.status = CORE_ERROR_OUT_OF_RANGE;
     if (job->result.status != CORE_OK) {
-        core_free(job->result.bytes);
         job->result
             = (core_rsrc_result_t){.status = job->result.status, .handle = CORE_RSRC_INVALID};
     }
@@ -546,14 +572,22 @@ static void _worker_stop(core_rsrc_worker_t *worker)
     }
 }
 
+static void _job_free(core_t *core, core_rsrc_job_t *job)
+{
+    mem_arena_deinit(&job->arena);
+    hal_lock_acquire(&_rsrc_lock);
+    mem_pool_free(&core->rsrc_jobs, job);
+    hal_lock_release(&_rsrc_lock);
+}
+
 static void _worker_free(core_rsrc_worker_t *worker)
 {
+    core_t *core = worker->core;
     core_rsrc_job_t *job;
     core_handle_t *handle;
     while ((job = worker->subs_head) != NULL) {
         worker->subs_head = job->next;
-        core_free(job->result.bytes);
-        core_free(job);
+        _job_free(core, job);
     }
     while ((handle = worker->handles) != NULL) {
         worker->handles = handle->next;
@@ -563,17 +597,34 @@ static void _worker_free(core_rsrc_worker_t *worker)
         hal_context_destroy(worker->context);
     if (worker->signal != NULL)
         hal_signal_destroy(worker->signal);
-    core_free(worker);
+    mem_arena_deinit(&worker->scratch);
+    mem_freelist_deinit(&worker->strings);
+    hal_lock_acquire(&_rsrc_lock);
+    mem_pool_free(&core->rsrc_workers_pool, worker);
+    hal_lock_release(&_rsrc_lock);
+}
+
+void core_rsrc_init(core_t *core)
+{
+    mem_pool_init(&core->rsrc_handles, core->allocator, sizeof(core_handle_t));
+    mem_pool_init(&core->rsrc_jobs, core->allocator, sizeof(core_rsrc_job_t));
+    mem_pool_init(&core->rsrc_workers_pool, core->allocator, sizeof(core_rsrc_worker_t));
 }
 
 core_status_t core_rsrc_task_init(vm_task_t *task)
 {
     core_rsrc_worker_t *worker;
-    worker = core_malloc(sizeof(*worker));
+    if (task == NULL || task->core == NULL)
+        return CORE_ERROR_INVALID_ARGUMENT;
+    hal_lock_acquire(&_rsrc_lock);
+    worker = mem_pool_alloc(&task->core->rsrc_workers_pool);
+    hal_lock_release(&_rsrc_lock);
     if (worker == NULL)
         return CORE_ERROR_NO_MEMORY;
-    memset(worker, 0, sizeof(*worker));
     worker->task = task;
+    worker->core = task->core;
+    mem_arena_init(&worker->scratch, task->core->allocator);
+    mem_freelist_init(&worker->strings, task->core->allocator);
     worker->next_handle = 1;
     worker->next_sub_id = 1;
     worker->context = hal_context_create(NULL, NULL);
@@ -647,6 +698,9 @@ void core_rsrc_deinit(core_t *core)
         next = mount->next;
         _release_mount(mount);
     }
+    mem_pool_deinit(&core->rsrc_handles);
+    mem_pool_deinit(&core->rsrc_jobs);
+    mem_pool_deinit(&core->rsrc_workers_pool);
 }
 
 core_status_t core_rsrc_mount(
@@ -667,11 +721,12 @@ core_status_t core_rsrc_mount(
             hal_lock_release(&_mount_lock);
             return CORE_ERROR_ALREADY_EXISTS;
         }
-    mount = core_malloc(sizeof(*mount) + path_size + 1u);
+    mount = mem_alloc(core->allocator, sizeof(*mount) + path_size + 1u);
     if (mount == NULL) {
         hal_lock_release(&_mount_lock);
         return CORE_ERROR_NO_MEMORY;
     }
+    mount->allocator = core->allocator;
     memcpy(mount + 1, path, path_size);
     ((char *) (mount + 1))[path_size] = '\0';
     mount->path = (char *) (mount + 1);
@@ -743,9 +798,13 @@ static core_status_t _validate_request(const core_rsrc_request_t *request)
 }
 
 core_status_t core_rsrc_call(
-    vm_task_t *task, const core_rsrc_request_t *request, core_rsrc_result_t *out_result)
+    vm_task_t *task,
+    const core_rsrc_request_t *request,
+    core_rsrc_result_t *out_result,
+    mem_arena_t *scratch)
 {
     core_rsrc_job_t job = {0};
+    mem_arena_temp_t temp;
     core_status_t status;
     if (out_result == NULL)
         return CORE_ERROR_INVALID_ARGUMENT;
@@ -760,7 +819,14 @@ core_status_t core_rsrc_call(
     job.worker = task->rsrc_worker;
     job.request = *request;
     job.result = *out_result;
+    job.output = scratch != NULL ? scratch : &job.worker->scratch;
+    temp = mem_arena_temp_begin(job.output);
     _execute_job(&job);
+    if (scratch == NULL) {
+        mem_arena_temp_end(temp);
+        job.result.bytes = NULL;
+        job.result.byte_count = 0;
+    }
     *out_result = job.result;
     return out_result->status;
 }
@@ -773,6 +839,7 @@ core_status_t core_rsrc_submit(
     core_rsrc_job_t *sub;
     core_rsrc_sub_t id;
     size_t data_size = 0;
+    void *data;
     bool start;
     if (task == NULL || request == NULL || out_sub == NULL)
         return CORE_ERROR_INVALID_ARGUMENT;
@@ -787,31 +854,35 @@ core_status_t core_rsrc_submit(
         data_size = strlen(request->path) + 1u;
     else if (request->op == CORE_RSRC_CONTROL)
         data_size = request->byte_count;
-    if (data_size > SIZE_MAX - sizeof(*sub))
-        return CORE_ERROR_OUT_OF_RANGE;
-    sub = core_malloc(sizeof(*sub) + data_size);
+    hal_lock_acquire(&_rsrc_lock);
+    sub = mem_pool_alloc(&task->core->rsrc_jobs);
+    hal_lock_release(&_rsrc_lock);
     if (sub == NULL)
         return CORE_ERROR_NO_MEMORY;
-    memset(sub, 0, sizeof(*sub));
+    mem_arena_init(&sub->arena, task->core->allocator);
+    sub->output = &sub->arena;
     sub->worker = worker;
     sub->request = *request;
     if (request->op != CORE_RSRC_LIST)
         sub->request.max_bytes = UINT32_MAX;
+    data = mem_arena_alloc(&sub->arena, data_size);
+    if (data == NULL) {
+        _job_free(task->core, sub);
+        return CORE_ERROR_NO_MEMORY;
+    }
     if (request->op == CORE_RSRC_REQUEST || request->op == CORE_RSRC_OPEN
         || request->op == CORE_RSRC_DESCRIBE) {
-        memcpy(sub->data, request->path, data_size);
-        sub->request.path = (const char *) sub->data;
+        memcpy(data, request->path, data_size);
+        sub->request.path = data;
     } else if (request->op == CORE_RSRC_CONTROL) {
-        if (data_size != 0) {
-            memcpy(sub->data, request->bytes, data_size);
-            sub->request.bytes = sub->data;
-        } else
-            sub->request.bytes = NULL;
+        if (data_size != 0)
+            memcpy(data, request->bytes, data_size);
+        sub->request.bytes = data;
     }
     sub->result = (core_rsrc_result_t){.handle = CORE_RSRC_INVALID};
     sub->context = hal_context_create(_job_trampoline, sub);
     if (sub->context == NULL) {
-        core_free(sub);
+        _job_free(task->core, sub);
         return CORE_ERROR_NO_MEMORY;
     }
     hal_lock_acquire(&_rsrc_lock);
@@ -819,7 +890,7 @@ core_status_t core_rsrc_submit(
         status = worker->stop ? CORE_ERROR_BUSY : CORE_ERROR_OUT_OF_RANGE;
         hal_lock_release(&_rsrc_lock);
         hal_context_destroy(sub->context);
-        core_free(sub);
+        _job_free(task->core, sub);
         return status;
     }
     sub->id = id = worker->next_sub_id++;
@@ -850,14 +921,14 @@ core_status_t core_rsrc_submit(
         worker->running = false;
         hal_lock_release(&_rsrc_lock);
         hal_context_destroy(sub->context);
-        core_free(sub);
+        _job_free(task->core, sub);
         return status;
     }
     return CORE_OK;
 }
 
 core_status_t core_rsrc_copy_out(
-    const void *bytes, uint32_t size, void **out_bytes, uint32_t *out_size)
+    core_rsrc_job_t *job, const void *bytes, uint32_t size, void **out_bytes, uint32_t *out_size)
 {
     void *copy;
     if (size == 0) {
@@ -865,7 +936,7 @@ core_status_t core_rsrc_copy_out(
         *out_size = 0;
         return CORE_OK;
     }
-    copy = core_malloc(size);
+    copy = core_rsrc_job_alloc(job, size);
     if (copy == NULL)
         return CORE_ERROR_NO_MEMORY;
     memcpy(copy, bytes, size);
@@ -947,12 +1018,18 @@ core_status_t core_rsrc_wait(
 }
 
 core_status_t core_rsrc_take(
-    vm_task_t *task, core_rsrc_sub_t sub, uint32_t capacity, core_rsrc_result_t *out_result)
+    vm_task_t *task,
+    core_rsrc_sub_t sub,
+    uint32_t capacity,
+    core_rsrc_result_t *out_result,
+    mem_arena_t *scratch)
 {
     core_rsrc_worker_t *worker;
     core_rsrc_job_t *entry;
     core_status_t status = CORE_OK;
-    if (task == NULL || out_result == NULL || (worker = task->rsrc_worker) == NULL)
+    void *bytes = NULL;
+    if (task == NULL || out_result == NULL || scratch == NULL
+        || (worker = task->rsrc_worker) == NULL)
         return CORE_ERROR_INVALID_ARGUMENT;
     hal_lock_acquire(&_rsrc_lock);
     entry = _find_job_locked(worker, sub);
@@ -964,12 +1041,19 @@ core_status_t core_rsrc_take(
         entry->result.byte_count > capacity
         || (entry->result.handle != CORE_RSRC_INVALID && capacity < sizeof(entry->result.handle)))
         status = CORE_ERROR_OUT_OF_RANGE;
+    else if (
+        entry->result.byte_count != 0
+        && (bytes = mem_arena_alloc(scratch, entry->result.byte_count)) == NULL)
+        status = CORE_ERROR_NO_MEMORY;
     else {
         *out_result = entry->result;
+        if (bytes != NULL)
+            memcpy(bytes, entry->result.bytes, entry->result.byte_count);
+        out_result->bytes = bytes;
         _remove_job_locked(worker, sub);
     }
     hal_lock_release(&_rsrc_lock);
     if (status == CORE_OK)
-        core_free(entry);
+        _job_free(task->core, entry);
     return status;
 }

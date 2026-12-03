@@ -95,7 +95,16 @@ static void _check_return(char *source, uint32_t expected)
 {
     char *program;
     size_t size;
-    char *args[] = {NULL, "-o", "-", "-Iinclude", "-Itest/codegen/language", source, NULL};
+    char *args[]
+        = {NULL,
+           "--stack-size",
+           "0x10000",
+           "-o",
+           "-",
+           "-Iinclude",
+           "-Itest/codegen/language",
+           source,
+           NULL};
     assert(_run_occ(args, false, &program, &size) == 0);
     _check_package(source, program, size, expected);
     free(program);

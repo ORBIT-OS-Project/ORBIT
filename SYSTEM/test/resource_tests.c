@@ -9,10 +9,9 @@ static core_status_t _describe_path(vm_task_t *task, const char *path, core_fs_i
     core_rsrc_request_t request
         = {.op = CORE_RSRC_DESCRIBE, .path = path, .max_bytes = sizeof(*info)};
     core_rsrc_result_t result;
-    core_status_t status = core_rsrc_call(task, &request, &result);
+    core_status_t status = core_rsrc_call(task, &request, &result, _scratch());
     if (status == CORE_OK && result.byte_count >= sizeof(*info))
         memcpy(info, result.bytes, sizeof(*info));
-    core_free(result.bytes);
     return status;
 }
 
@@ -35,14 +34,13 @@ static core_status_t _read_path(
     _close_handle(task, handle);
     if (status == CORE_OK && byte_count != 0)
         memcpy(buffer, bytes, byte_count);
-    core_free(bytes);
     *out_size = byte_count;
     return status;
 }
 
 TEST("Task arguments can be replaced")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 1, 1, 0),
@@ -68,13 +66,13 @@ TEST("Task arguments can be replaced")
 TEST("Resource instructions with out-of-range registers are rejected")
 {
     const uint32_t open[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 4, 6, 0),
         INSTRUCTION4(VM_OPCODE_OPEN, 0, 2, 4, 6),
         INSTRUCTION0(VM_OPCODE_EXIT),
     };
     const uint32_t spawn[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 6, 5, 0),
         INSTRUCTION3(VM_OPCODE_SPAWN, 5, 0, 1),
         INSTRUCTION0(VM_OPCODE_EXIT),
@@ -85,7 +83,7 @@ TEST("Resource instructions with out-of-range registers are rejected")
 
 TEST("POLL with unknown subscription reports INVALID_ARGUMENT")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 6, 7, 0),
@@ -102,7 +100,7 @@ TEST("POLL with unknown subscription reports INVALID_ARGUMENT")
 
 TEST("REQUEST with zero rights reports INVALID_ARGUMENT")
 {
-    enum { MAIN = 13 };
+    enum { MAIN = 14 };
     const uint32_t program[] = {
         PROGRAM_HEADER_CONSTANTS(MAIN, 20),
         16u,
@@ -128,7 +126,7 @@ TEST("REQUEST with zero rights reports INVALID_ARGUMENT")
 
 TEST("WAIT validates its pointer arguments")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 16, 19, 0),
@@ -148,7 +146,7 @@ TEST("WAIT validates its pointer arguments")
 
 TEST("RESULT with unknown subscription reports INVALID_ARGUMENT")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 10, 14, 0),
@@ -167,7 +165,7 @@ TEST("RESULT with unknown subscription reports INVALID_ARGUMENT")
 
 TEST("Task arguments are private and readable")
 {
-    enum { MAIN = 10 };
+    enum { MAIN = 11 };
     const uint32_t program[] = {
         PROGRAM_HEADER_CONSTANTS(MAIN, 8),
         4u,
@@ -227,7 +225,7 @@ static void _check_spawned(void *context)
 
 TEST("SPAWN creates a task from a package handle")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t child_program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 1, 1, 0),
@@ -308,7 +306,6 @@ TEST("SPAWN creates a task from a package handle")
     assert(
         _control_handle(&task, child_handle, CORE_TASK_OP_WAIT, NULL, 0, 0, &result, &result_size)
         == CORE_OK);
-    core_free(result);
     _close_handle(&task, child_handle);
     _close_handle(&task, directory_handle);
     _close_handle(&task, resource_handle);
@@ -318,7 +315,7 @@ TEST("SPAWN creates a task from a package handle")
 
 TEST("SPAWN instruction creates a task")
 {
-    enum { MAIN = 15 };
+    enum { MAIN = 16 };
     const uint32_t program[] = {
         PROGRAM_HEADER_CONSTANTS(MAIN, 28),
         22u,
@@ -346,7 +343,7 @@ TEST("SPAWN instruction creates a task")
         INSTRUCTION0(VM_OPCODE_EXIT),
     };
     const uint32_t child_program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 1, 1, 0),
         INSTRUCTION0(VM_OPCODE_EXIT),
     };
@@ -366,7 +363,7 @@ TEST("SPAWN instruction creates a task")
 TEST("Raw input devices are available to native clients only")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 1, 1, 0),
         INSTRUCTION0(VM_OPCODE_EXIT),
     };
@@ -389,7 +386,7 @@ TEST("Raw input devices are available to native clients only")
 TEST("Input writes wake the reading task until it exits")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 1, 1, 0),
         INSTRUCTION0(VM_OPCODE_EXIT),
     };

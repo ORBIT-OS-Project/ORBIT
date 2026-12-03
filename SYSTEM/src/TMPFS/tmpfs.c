@@ -29,6 +29,8 @@ typedef struct _tmpfs_node
 
 struct _core_tmpfs
 {
+    mem_allocator_t allocator;
+    mem_freelist_t heap;
     _tmpfs_node_t *root;
     _tmpfs_node_t *detached;
     const uint8_t *archive;
@@ -45,6 +47,7 @@ typedef struct
 } _archive_entry_t;
 
 static _tmpfs_node_t *_insert_node(
+    core_tmpfs_t *mount,
     _tmpfs_node_t **link,
     _tmpfs_node_t *parent,
     const char *name,
@@ -54,7 +57,7 @@ static _tmpfs_node_t *_insert_node(
 {
     if (name_size > SIZE_MAX - sizeof(_tmpfs_node_t) - 1u)
         return NULL;
-    _tmpfs_node_t *node = core_malloc(sizeof(*node) + name_size + 1u);
+    _tmpfs_node_t *node = mem_freelist_alloc(&mount->heap, sizeof(*node) + name_size + 1u);
     if (node == NULL)
         return NULL;
     memset(node, 0, sizeof(*node));
@@ -72,24 +75,11 @@ static _tmpfs_node_t *_insert_node(
     return node;
 }
 
-static void _destroy_tree(_tmpfs_node_t *node)
-{
-    while (node != NULL) {
-        _tmpfs_node_t *next = node->next;
-        _destroy_tree(node->children);
-        if (!node->archived)
-            core_free(node->data);
-        core_free(node);
-        node = next;
-    }
-}
-
 static void _destroy(void *context)
 {
     core_tmpfs_t *mount = context;
-    _destroy_tree(mount->root);
-    _destroy_tree(mount->detached);
-    core_free(mount);
+    mem_freelist_deinit(&mount->heap);
+    mem_free(mount->allocator, mount, sizeof(*mount));
 }
 
 static bool _name_is(const char *child, const char *name, size_t size)
@@ -282,7 +272,8 @@ static core_status_t _walk(core_tmpfs_t *mount, const char *path, _tmpfs_node_t 
             _archive_entry_t entry;
             if (!_archive_lookup(mount, node, cursor, name_size, &entry))
                 return CORE_ERROR_NOT_FOUND;
-            child = _insert_node(&node->children, node, cursor, name_size, entry.kind, &entry);
+            child
+                = _insert_node(mount, &node->children, node, cursor, name_size, entry.kind, &entry);
             if (child == NULL)
                 return CORE_ERROR_NO_MEMORY;
         }
@@ -318,7 +309,8 @@ static core_status_t _resolve(
     return status;
 }
 
-static core_status_t _write(_tmpfs_node_t *node, uint64_t offset, const void *data, size_t count)
+static core_status_t _write(
+    core_tmpfs_t *mount, _tmpfs_node_t *node, uint64_t offset, const void *data, size_t count)
 {
     if (node->kind != CORE_RSRC_KIND_RESOURCE)
         return CORE_ERROR_IS_DIRECTORY;
@@ -330,7 +322,7 @@ static core_status_t _write(_tmpfs_node_t *node, uint64_t offset, const void *da
         return CORE_ERROR_OUT_OF_RANGE;
     size_t end = (size_t) offset + count;
     if (end > node->size) {
-        uint8_t *buffer = core_realloc(node->data, end);
+        uint8_t *buffer = mem_freelist_resize(&mount->heap, node->data, end);
         if (buffer == NULL)
             return CORE_ERROR_NO_MEMORY;
         if (offset > node->size)
@@ -364,7 +356,7 @@ static core_status_t _cache_archive_children(core_tmpfs_t *mount, _tmpfs_node_t 
             *tail = *link;
             *link = (*link)->next;
             (*tail)->next = NULL;
-        } else if (_insert_node(tail, directory, name, size, entry.kind, &entry) == NULL) {
+        } else if (_insert_node(mount, tail, directory, name, size, entry.kind, &entry) == NULL) {
             status = CORE_ERROR_NO_MEMORY;
             break;
         }
@@ -406,8 +398,7 @@ static core_status_t _describe(
     core_tmpfs_t *mount = context;
     _tmpfs_node_t *node = resource;
     core_fs_info_t *info;
-    (void) job;
-    info = core_malloc(sizeof(*info));
+    info = core_rsrc_job_alloc(job, sizeof(*info));
     if (info == NULL)
         return CORE_ERROR_NO_MEMORY;
     hal_lock_acquire(&mount->lock);
@@ -433,12 +424,11 @@ static core_status_t _list(
     _tmpfs_node_t *directory = resource;
     uint8_t *buffer;
     uint32_t written = 0;
-    (void) job;
     if (directory->kind != CORE_RSRC_KIND_DIRECTORY)
         return CORE_ERROR_NOT_DIRECTORY;
     if (requested == 0)
-        return core_rsrc_copy_out(NULL, 0, out_bytes, out_size);
-    buffer = core_malloc(requested);
+        return core_rsrc_copy_out(job, NULL, 0, out_bytes, out_size);
+    buffer = core_rsrc_job_alloc(job, requested);
     if (buffer == NULL)
         return CORE_ERROR_NO_MEMORY;
     hal_lock_acquire(&mount->lock);
@@ -452,10 +442,8 @@ static core_status_t _list(
                 break;
     }
     hal_lock_release(&mount->lock);
-    if (status != CORE_OK) {
-        core_free(buffer);
+    if (status != CORE_OK)
         return status;
-    }
     *out_bytes = buffer;
     *out_size = written;
     return CORE_OK;
@@ -497,7 +485,6 @@ static core_status_t _control(
     _tmpfs_node_t *node = resource;
     core_status_t status = CORE_ERROR_INVALID_ARGUMENT;
     uint64_t offset;
-    (void) job;
     (void) caller;
     *out_bytes = NULL;
     *out_size = 0;
@@ -523,7 +510,7 @@ static core_status_t _control(
             goto done;
         }
         const uint8_t *data = node->archived ? node->archive_data : node->data;
-        status = core_rsrc_copy_out(data + (size_t) offset, requested, out_bytes, out_size);
+        status = core_rsrc_copy_out(job, data + (size_t) offset, requested, out_bytes, out_size);
         goto done;
     }
     if (op == CORE_FS_OP_WRITE) {
@@ -535,9 +522,9 @@ static core_status_t _control(
             goto done;
         }
         memcpy(&offset, input, 8u);
-        status = _write(node, offset, (const uint8_t *) input + 8u, written);
+        status = _write(mount, node, offset, (const uint8_t *) input + 8u, written);
         if (status == CORE_OK)
-            status = core_rsrc_copy_out(&written, 4u, out_bytes, out_size);
+            status = core_rsrc_copy_out(job, &written, 4u, out_bytes, out_size);
         goto done;
     }
     if (op != CORE_FS_OP_CREATE && op != CORE_FS_OP_REMOVE) {
@@ -562,8 +549,8 @@ static core_status_t _control(
         if (*_child_link(&node->children, name, name_size) != NULL
             || _archive_lookup(mount, node, name, name_size, NULL))
             goto done;
-        _tmpfs_node_t *child
-            = _insert_node(&node->children, node, name, name_size, (core_rsrc_kind_t) kind, NULL);
+        _tmpfs_node_t *child = _insert_node(
+            mount, &node->children, node, name, name_size, (core_rsrc_kind_t) kind, NULL);
         status = child != NULL ? CORE_OK : CORE_ERROR_NO_MEMORY;
     } else if (_valid_name(input, input_size))
         status = _remove(mount, node, input, input_size);
@@ -594,11 +581,12 @@ static const core_rsrc_ops_t _ops = {
 core_tmpfs_t *core_tmpfs_mount(core_t *core, const char *path)
 {
     core_tmpfs_t *mount;
-    mount = core_malloc(sizeof(*mount));
+    mount = mem_alloc(core->allocator, sizeof(*mount));
     if (mount == NULL)
         return NULL;
-    memset(mount, 0, sizeof(*mount));
-    if (_insert_node(&mount->root, NULL, "", 0, CORE_RSRC_KIND_DIRECTORY, NULL) == NULL
+    mount->allocator = core->allocator;
+    mem_freelist_init(&mount->heap, core->allocator);
+    if (_insert_node(mount, &mount->root, NULL, "", 0, CORE_RSRC_KIND_DIRECTORY, NULL) == NULL
         || core_rsrc_mount(core, path, &_ops, mount) != CORE_OK) {
         _destroy(mount);
         return NULL;

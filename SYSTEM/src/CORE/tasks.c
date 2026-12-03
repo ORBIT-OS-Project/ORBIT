@@ -46,7 +46,10 @@ struct _core_task_record
     _task_rsrc_t args;
     _task_rsrc_t resources;
     core_task_id_t id;
+    core_t *core;
     vm_task_t *task;
+    uint32_t references;
+    bool owned;
     bool killed;
     core_task_record_t *next;
     _task_arg_t *arg_entries;
@@ -78,22 +81,42 @@ static core_task_state_t _state(const core_task_record_t *record)
     return record->task == NULL ? CORE_TASK_FINISHED : CORE_TASK_RUNNING;
 }
 
-static void _free_args(_task_arg_t *entries, uint32_t count)
+static void _unref_locked(core_task_record_t *record)
 {
-    uint32_t i;
-    for (i = 0; i < count; i++)
-        core_free(entries[i].bytes);
-    core_free(entries);
+    core_task_record_t **link;
+    if (--record->references != 0)
+        return;
+    link = &record->core->task_registry;
+    while (*link != NULL && *link != record)
+        link = &(*link)->next;
+    if (*link != NULL)
+        *link = record->next;
+    mem_pool_free(&record->core->task_records, record);
 }
 
-static void _free_bindings(_task_binding_t *bindings, uint32_t count)
+static core_task_record_t *_record_of(void *resource)
 {
-    uint32_t i;
-    for (i = 0; i < count; i++) {
-        core_free(bindings[i].name);
-        core_free(bindings[i].path);
-    }
-    core_free(bindings);
+    if (resource == (void *) &_task_root || *(const uint32_t *) resource == _TASK_RSRC_ARG)
+        return NULL;
+    return ((_task_rsrc_t *) resource)->record;
+}
+
+static void _release(void *resource)
+{
+    core_task_record_t *record = _record_of(resource);
+    if (record == NULL)
+        return;
+    hal_lock_acquire(&_task_lock);
+    _unref_locked(record);
+    hal_lock_release(&_task_lock);
+}
+
+static void *_retain_locked(void *resource)
+{
+    core_task_record_t *record = _record_of(resource);
+    if (record != NULL)
+        record->references++;
+    return resource;
 }
 
 static bool _read_word(const uint8_t *data, uint32_t size, uint32_t *offset, uint32_t *out)
@@ -105,18 +128,20 @@ static bool _read_word(const uint8_t *data, uint32_t size, uint32_t *offset, uin
     return true;
 }
 
-static char *_copy_path(const char *path)
+static char *_copy_string(mem_arena_t *arena, const char *string)
 {
-    size_t size;
-    char *copy;
+    size_t size = strlen(string) + 1u;
+    char *copy = mem_arena_alloc(arena, size);
+    if (copy != NULL)
+        memcpy(copy, string, size);
+    return copy;
+}
+
+static char *_copy_path(mem_arena_t *arena, const char *path)
+{
     if (path == NULL || path[0] != '/')
         return NULL;
-    size = strlen(path);
-    copy = core_malloc(size + 1u);
-    if (copy == NULL)
-        return NULL;
-    memcpy(copy, path, size + 1u);
-    return copy;
+    return _copy_string(arena, path);
 }
 
 static bool _valid_relative_path(const char *path)
@@ -161,12 +186,12 @@ static void _package_name(vm_task_t *task, const void **out_bytes, uint32_t *out
     }
 }
 
-static core_status_t _copy_arg(_task_arg_t *arg, const void *bytes, uint32_t size)
+static core_status_t _copy_arg(mem_arena_t *arena, _task_arg_t *arg, const void *bytes, uint32_t size)
 {
     arg->kind = _TASK_RSRC_ARG;
     arg->size = size;
-    arg->bytes = size == 0 ? NULL : core_malloc(size);
-    if (size != 0 && arg->bytes == NULL)
+    arg->bytes = mem_arena_alloc(arena, size);
+    if (arg->bytes == NULL)
         return CORE_ERROR_NO_MEMORY;
     if (size != 0)
         memcpy(arg->bytes, bytes, size);
@@ -183,37 +208,37 @@ core_status_t core_task_set_args(vm_task_t *task, const core_task_arg_t *args, u
         return CORE_ERROR_INVALID_ARGUMENT;
     if (count > UINT32_MAX / sizeof(*entries))
         return CORE_ERROR_OUT_OF_RANGE;
+    for (i = 0; i < count; i++)
+        if (args[i].size != 0u && args[i].bytes == NULL)
+            return CORE_ERROR_INVALID_ARGUMENT;
     if (count != 0u) {
-        entries = core_malloc((size_t) count * sizeof(*entries));
+        entries = mem_arena_alloc(&task->arena, (size_t) count * sizeof(*entries));
         if (entries == NULL)
             return CORE_ERROR_NO_MEMORY;
-        memset(entries, 0, (size_t) count * sizeof(*entries));
-        for (i = 0; i < count; i++) {
-            if (args[i].size != 0u && args[i].bytes == NULL) {
-                status = CORE_ERROR_INVALID_ARGUMENT;
-                break;
-            }
-            status = _copy_arg(&entries[i], args[i].bytes, args[i].size);
-            if (status != CORE_OK)
-                break;
-        }
+        for (i = 0; i < count && status == CORE_OK; i++)
+            status = _copy_arg(&task->arena, &entries[i], args[i].bytes, args[i].size);
     }
-    if (status != CORE_OK) {
-        _free_args(entries, count);
+    if (status != CORE_OK)
         return status;
-    }
     hal_lock_acquire(&_task_lock);
     record = _find_locked(task->core, task->id);
     if (record == NULL || record->task != task) {
         hal_lock_release(&_task_lock);
-        _free_args(entries, count);
         return CORE_ERROR_NOT_FOUND;
     }
-    _free_args(record->arg_entries, record->arg_count);
     record->arg_entries = entries;
     record->arg_count = count;
     hal_lock_release(&_task_lock);
     return CORE_OK;
+}
+
+static void _release_task(vm_task_t *task)
+{
+    vm_release_memory(task);
+    mem_arena_deinit(&task->arena);
+    task->program = NULL;
+    task->marks = NULL;
+    task->globals = NULL;
 }
 
 bool vm_init_task_from_memory(
@@ -229,39 +254,40 @@ bool vm_init_task_from_memory(
     header = (const vm_header_t *) program;
     if (header->magic != VM_MAGIC || header->constants_size > byte_size - sizeof(*header)
         || header->constants_size > VM_STACK_BASE - VM_CONST_BASE
-        || header->global_regs > UINT32_MAX / sizeof(uint32_t))
+        || header->global_regs > UINT32_MAX / sizeof(uint32_t)
+        || header->stack_size % sizeof(uint32_t) != 0u
+        || header->stack_size > VM_HEAP_BASE - VM_STACK_BASE)
         return false;
     memset(task, 0, sizeof(*task));
     task->core = core;
     task->heap_free = UINT32_MAX;
-    task->program = core_malloc(byte_size);
-    if (task->program == NULL)
-        return false;
-    record = core_malloc(sizeof(*record));
-    if (record == NULL) {
-        core_free(task->program);
-        task->program = NULL;
-        return false;
-    }
-    memset(record, 0, sizeof(*record));
+    mem_arena_init(&task->arena, core->allocator);
+    hal_lock_acquire(&_task_lock);
+    record = mem_pool_alloc(&core->task_records);
+    hal_lock_release(&_task_lock);
+    task->program = mem_arena_alloc(&task->arena, byte_size);
+    if (record == NULL || task->program == NULL)
+        goto fail;
     record->self.kind = _TASK_RSRC_TASK;
     record->self.record = record;
     record->args.kind = _TASK_RSRC_ARGS;
     record->args.record = record;
     record->resources.kind = _TASK_RSRC_RESOURCES;
     record->resources.record = record;
+    record->core = core;
     record->task = task;
+    record->references = 1;
+    record->owned = true;
     memcpy(task->program, program, byte_size);
     task->program_size = byte_size;
-    if (!vm_verify(task))
+    if (!vm_verify(task) || !vm_init_memory(task))
         goto fail;
     _package_name(task, &name, &name_size);
-    record->arg_entries = core_malloc(sizeof(*record->arg_entries));
+    record->arg_entries = mem_arena_alloc(&task->arena, sizeof(*record->arg_entries));
     if (record->arg_entries == NULL)
         goto fail;
-    memset(record->arg_entries, 0, sizeof(*record->arg_entries));
     record->arg_count = 1;
-    if (_copy_arg(record->arg_entries, name, name_size) != CORE_OK
+    if (_copy_arg(&task->arena, record->arg_entries, name, name_size) != CORE_OK
         || core_rsrc_task_init(task) != CORE_OK)
         goto fail;
     hal_lock_acquire(&_task_lock);
@@ -276,12 +302,10 @@ bool vm_init_task_from_memory(
     hal_lock_release(&_task_lock);
     return true;
 fail:
-    _free_args(record->arg_entries, record->arg_count);
-    core_free(record);
-    core_free(task->marks);
-    core_free(task->program);
-    task->marks = NULL;
-    task->program = NULL;
+    hal_lock_acquire(&_task_lock);
+    mem_pool_free(&core->task_records, record);
+    hal_lock_release(&_task_lock);
+    _release_task(task);
     return false;
 }
 
@@ -295,28 +319,17 @@ void vm_destroy_task(vm_task_t *task)
     if (task->core != NULL) {
         hal_lock_acquire(&_task_lock);
         record = _find_locked(task->core, task->id);
-        if (record != NULL) {
-            _free_args(record->arg_entries, record->arg_count);
-            _free_bindings(record->bindings, record->binding_count);
+        if (record != NULL && record->owned) {
+            record->owned = false;
             record->arg_entries = NULL;
             record->arg_count = 0;
             record->bindings = NULL;
             record->binding_count = 0;
+            _unref_locked(record);
         }
         hal_lock_release(&_task_lock);
     }
-    core_free(task->heap);
-    core_free(task->marks);
-    core_free(task->frames);
-    core_free(task->program);
-    core_free(task->stack);
-    core_free(task->globals);
-    task->heap = NULL;
-    task->marks = NULL;
-    task->frames = NULL;
-    task->program = NULL;
-    task->stack = NULL;
-    task->globals = NULL;
+    _release_task(task);
 }
 
 void core_task_complete(vm_task_t *task)
@@ -338,20 +351,17 @@ void core_task_complete(vm_task_t *task)
 
 void core_task_cleanup(core_t *core)
 {
-    core_task_record_t *record;
     if (core == NULL)
         return;
-    hal_lock_acquire(&_task_lock);
-    record = core->task_registry;
     core->task_registry = NULL;
-    hal_lock_release(&_task_lock);
-    while (record != NULL) {
-        core_task_record_t *next = record->next;
-        _free_args(record->arg_entries, record->arg_count);
-        _free_bindings(record->bindings, record->binding_count);
-        core_free(record);
-        record = next;
-    }
+    mem_pool_deinit(&core->task_records);
+    mem_pool_deinit(&core->tasks);
+}
+
+void core_task_init(core_t *core)
+{
+    mem_pool_init(&core->task_records, core->allocator, sizeof(core_task_record_t));
+    mem_pool_init(&core->tasks, core->allocator, sizeof(vm_task_t));
 }
 
 static core_status_t _kill(core_t *core, core_task_id_t id)
@@ -426,12 +436,56 @@ static int _parse_id(const char *data, size_t size, core_task_id_t *out_id)
     return 1;
 }
 
+static void _free_task(vm_task_t *task)
+{
+    core_t *core = task->core;
+    hal_lock_acquire(&_task_lock);
+    mem_pool_free(&core->tasks, task);
+    hal_lock_release(&_task_lock);
+}
+
 static void _run_spawned(void *argument)
 {
     vm_task_t *task = argument;
     vm_run(task);
     vm_destroy_task(task);
-    core_free(task);
+    _free_task(task);
+}
+
+static core_status_t _attach_child(
+    vm_task_t *spawned,
+    const _task_arg_t *args,
+    uint32_t arg_count,
+    const _task_binding_t *resources,
+    uint32_t resource_count)
+{
+    mem_arena_t *arena = &spawned->arena;
+    _task_arg_t *child_args = mem_arena_alloc(arena, (size_t) arg_count * sizeof(*args));
+    _task_binding_t *bindings = mem_arena_alloc(arena, (size_t) resource_count * sizeof(*resources));
+    core_task_record_t *record;
+    uint32_t i;
+    if (child_args == NULL || bindings == NULL)
+        return CORE_ERROR_NO_MEMORY;
+    for (i = 0; i < arg_count; i++)
+        if (_copy_arg(arena, &child_args[i], args[i].bytes, args[i].size) != CORE_OK)
+            return CORE_ERROR_NO_MEMORY;
+    for (i = 0; i < resource_count; i++) {
+        bindings[i] = resources[i];
+        bindings[i].name = _copy_string(arena, resources[i].name);
+        bindings[i].path = _copy_string(arena, resources[i].path);
+        if (bindings[i].name == NULL || bindings[i].path == NULL)
+            return CORE_ERROR_NO_MEMORY;
+    }
+    hal_lock_acquire(&_task_lock);
+    record = _find_locked(spawned->core, spawned->id);
+    if (arg_count != 0u) {
+        record->arg_entries = child_args;
+        record->arg_count = arg_count;
+    }
+    record->bindings = bindings;
+    record->binding_count = resource_count;
+    hal_lock_release(&_task_lock);
+    return CORE_OK;
 }
 
 core_status_t core_task_spawn_request(
@@ -440,16 +494,17 @@ core_status_t core_task_spawn_request(
     const uint8_t *data = request;
     _task_arg_t *args = NULL;
     _task_binding_t *resources = NULL;
-    core_task_record_t *record;
-    uint8_t *package = NULL;
+    mem_arena_t *scratch;
+    mem_arena_temp_t temp;
     vm_task_t *spawned = NULL;
     core_rsrc_handle_t child = CORE_RSRC_INVALID;
-    uint32_t package_handle, arg_count, resource_count, offset = 0;
-    uint32_t package_size = 0, i, j;
+    uint32_t package_handle, arg_count, resource_count, offset = 0, i, j;
     core_status_t status = CORE_ERROR_INVALID_ARGUMENT;
-    if (task == NULL || task->core == NULL || data == NULL || out_task == NULL)
+    if (task == NULL || task->core == NULL || data == NULL || out_task == NULL
+        || (scratch = core_rsrc_task_scratch(task)) == NULL)
         return CORE_ERROR_INVALID_ARGUMENT;
     *out_task = CORE_RSRC_INVALID;
+    temp = mem_arena_temp_begin(scratch);
     if (!_read_word(data, size, &offset, &package_handle)
         || !_read_word(data, size, &offset, &arg_count)
         || !_read_word(data, size, &offset, &resource_count))
@@ -459,27 +514,17 @@ core_status_t core_task_spawn_request(
         || arg_count > UINT32_MAX / sizeof(*args)
         || resource_count > UINT32_MAX / sizeof(*resources))
         goto done;
-    if (arg_count != 0u) {
-        args = core_malloc((size_t) arg_count * sizeof(*args));
-        if (args == NULL) {
-            status = CORE_ERROR_NO_MEMORY;
-            goto done;
-        }
-        memset(args, 0, (size_t) arg_count * sizeof(*args));
-    }
-    if (resource_count != 0u) {
-        resources = core_malloc((size_t) resource_count * sizeof(*resources));
-        if (resources == NULL) {
-            status = CORE_ERROR_NO_MEMORY;
-            goto done;
-        }
-        memset(resources, 0, (size_t) resource_count * sizeof(*resources));
-    }
+    status = CORE_ERROR_NO_MEMORY;
+    args = mem_arena_alloc(scratch, (size_t) arg_count * sizeof(*args));
+    resources = mem_arena_alloc(scratch, (size_t) resource_count * sizeof(*resources));
+    if (args == NULL || resources == NULL)
+        goto done;
+    status = CORE_ERROR_INVALID_ARGUMENT;
     for (i = 0; i < arg_count; i++) {
         uint32_t arg_size;
         if (!_read_word(data, size, &offset, &arg_size) || arg_size > size - offset)
             goto done;
-        status = _copy_arg(&args[i], data + offset, arg_size);
+        status = _copy_arg(scratch, &args[i], data + offset, arg_size);
         if (status != CORE_OK)
             goto done;
         status = CORE_ERROR_INVALID_ARGUMENT;
@@ -498,16 +543,15 @@ core_status_t core_task_spawn_request(
         resources[i].rights = rights;
         resources[i].handle = handle;
         status = core_rsrc_share_info(
-            task, handle, &resources[i].path, &resources[i].rights, &resources[i].kind);
+            task, handle, scratch, &resources[i].path, &resources[i].rights, &resources[i].kind);
         if (status != CORE_OK)
             goto done;
-        resources[i].name = core_malloc((size_t) name_size + 1u);
+        resources[i].name = mem_arena_alloc(scratch, (size_t) name_size + 1u);
         if (resources[i].name == NULL) {
             status = CORE_ERROR_NO_MEMORY;
             goto done;
         }
         memcpy(resources[i].name, data + offset, name_size);
-        resources[i].name[name_size] = '\0';
         for (j = 0; j < i; j++)
             if (strcmp(resources[j].name, resources[i].name) == 0) {
                 status = CORE_ERROR_ALREADY_EXISTS;
@@ -530,48 +574,39 @@ core_status_t core_task_spawn_request(
                .max_bytes = count};
         core_rsrc_result_t result;
         memcpy(input + sizeof(uint64_t), &count, sizeof(count));
-        status = core_rsrc_call(task, &read, &result);
-        package = result.bytes;
-        package_size = result.byte_count;
+        status = core_rsrc_call(task, &read, &result, scratch);
         if (status != CORE_OK)
             goto done;
-    }
-    spawned = core_malloc(sizeof(*spawned));
-    if (spawned == NULL) {
-        status = CORE_ERROR_NO_MEMORY;
-        goto done;
-    }
-    if (!vm_init_task_from_memory(task->core, (const uint32_t *) package, package_size, spawned)) {
-        core_free(spawned);
-        spawned = NULL;
-        status = CORE_ERROR_INVALID_ARGUMENT;
-        goto done;
+        hal_lock_acquire(&_task_lock);
+        spawned = mem_pool_alloc(&task->core->tasks);
+        hal_lock_release(&_task_lock);
+        if (spawned == NULL) {
+            status = CORE_ERROR_NO_MEMORY;
+            goto done;
+        }
+        if (!vm_init_task_from_memory(
+                task->core, (const uint32_t *) result.bytes, result.byte_count, spawned)) {
+            _free_task(spawned);
+            spawned = NULL;
+            status = CORE_ERROR_INVALID_ARGUMENT;
+            goto done;
+        }
     }
     for (i = 0; i < resource_count; i++) {
         status = core_rsrc_share(task, resources[i].handle, spawned);
         if (status != CORE_OK)
             goto done;
     }
-    hal_lock_acquire(&_task_lock);
-    record = _find_locked(task->core, spawned->id);
-    if (arg_count != 0) {
-        _free_args(record->arg_entries, record->arg_count);
-        record->arg_entries = args;
-        record->arg_count = arg_count;
-        args = NULL;
-    }
-    record->bindings = resources;
-    record->binding_count = resource_count;
-    resources = NULL;
-    hal_lock_release(&_task_lock);
+    status = _attach_child(spawned, args, arg_count, resources, resource_count);
+    if (status != CORE_OK)
+        goto done;
     {
         char path[sizeof("/task/") + 10u] = "/task/";
         core_rsrc_request_t open_request = {.op = CORE_RSRC_OPEN, .rights = CORE_FS_RIGHT_DESCRIBE};
         core_rsrc_result_t open_result;
         _format_id(spawned->id, path + sizeof("/task/") - 1u);
         open_request.path = path;
-        status = core_rsrc_call(task, &open_request, &open_result);
-        core_free(open_result.bytes);
+        status = core_rsrc_call(task, &open_request, &open_result, NULL);
         if (status != CORE_OK)
             goto done;
         child = open_result.handle;
@@ -587,18 +622,13 @@ done:
     if (child != CORE_RSRC_INVALID) {
         core_rsrc_request_t close_request = {.op = CORE_RSRC_CLOSE, .handle = child};
         core_rsrc_result_t close_result;
-        core_rsrc_call(task, &close_request, &close_result);
-        core_free(close_result.bytes);
+        core_rsrc_call(task, &close_request, &close_result, NULL);
     }
     if (spawned != NULL) {
         vm_destroy_task(spawned);
-        core_free(spawned);
+        _free_task(spawned);
     }
-    if (resources != NULL)
-        _free_bindings(resources, resource_count);
-    if (args != NULL)
-        _free_args(args, arg_count);
-    core_free(package);
+    mem_arena_temp_end(temp);
     return status;
 }
 
@@ -633,7 +663,12 @@ static _task_binding_t *_find_binding_locked(
 }
 
 core_status_t core_task_rewrite(
-    vm_task_t *task, const char *path, char **out_path, uint32_t *out_rights, bool *out_shared)
+    vm_task_t *task,
+    const char *path,
+    mem_arena_t *arena,
+    char **out_path,
+    uint32_t *out_rights,
+    bool *out_shared)
 {
     const char *cursor = path, *component;
     core_task_record_t *record;
@@ -671,7 +706,7 @@ core_status_t core_task_rewrite(
         return CORE_ERROR_NOT_FOUND;
     }
     if (*cursor == '\0') {
-        redirect = _copy_path(binding->path);
+        redirect = _copy_path(arena, binding->path);
         *out_shared = binding->kind == CORE_RSRC_KIND_RESOURCE;
     } else if (binding->kind != CORE_RSRC_KIND_DIRECTORY) {
         hal_lock_release(&_task_lock);
@@ -684,7 +719,7 @@ core_status_t core_task_rewrite(
             hal_lock_release(&_task_lock);
             return CORE_ERROR_OUT_OF_RANGE;
         }
-        redirect = core_malloc(path_size + separator + relative_size + 1u);
+        redirect = mem_arena_alloc(arena, path_size + separator + relative_size + 1u);
         if (redirect != NULL) {
             memcpy(redirect, binding->path, path_size);
             if (separator != 0u)
@@ -699,6 +734,16 @@ core_status_t core_task_rewrite(
         return CORE_ERROR_NO_MEMORY;
     *out_path = redirect;
     *out_rights = rights;
+    return CORE_OK;
+}
+
+static core_status_t _found(
+    void *resource, core_rsrc_kind_t kind, void **out_resource, core_rsrc_kind_t *out_kind)
+{
+    hal_lock_acquire(&_task_lock);
+    *out_resource = _retain_locked(resource);
+    hal_lock_release(&_task_lock);
+    *out_kind = kind;
     return CORE_OK;
 }
 
@@ -735,15 +780,11 @@ static core_status_t _resolve(
         }
         hal_lock_release(&_task_lock);
         if (!_next_component(&cursor, &component, &size)) {
-            *out_resource = &record->self;
-            *out_kind = CORE_RSRC_KIND_RESOURCE;
-            return CORE_OK;
+            return _found(&record->self, CORE_RSRC_KIND_RESOURCE, out_resource, out_kind);
         }
         if (size == 4u && memcmp(component, "args", 4u) == 0) {
             if (!_next_component(&cursor, &component, &size)) {
-                *out_resource = &record->args;
-                *out_kind = CORE_RSRC_KIND_DIRECTORY;
-                return CORE_OK;
+                return _found(&record->args, CORE_RSRC_KIND_DIRECTORY, out_resource, out_kind);
             }
             if (!_parse_id(component, size, &index))
                 return CORE_ERROR_NOT_FOUND;
@@ -762,9 +803,7 @@ static core_status_t _resolve(
         if (size == 9u && memcmp(component, "resources", 9u) == 0) {
             if (_next_component(&cursor, &component, &size))
                 return CORE_ERROR_NOT_FOUND;
-            *out_resource = &record->resources;
-            *out_kind = CORE_RSRC_KIND_DIRECTORY;
-            return CORE_OK;
+            return _found(&record->resources, CORE_RSRC_KIND_DIRECTORY, out_resource, out_kind);
         }
         return CORE_ERROR_NOT_FOUND;
     }
@@ -774,10 +813,11 @@ static core_status_t _resolve(
         return CORE_ERROR_NOT_FOUND;
     hal_lock_acquire(&_task_lock);
     record = _find_locked(core, id);
+    if (record != NULL)
+        *out_resource = _retain_locked(&record->self);
     hal_lock_release(&_task_lock);
     if (record == NULL)
         return CORE_ERROR_NOT_FOUND;
-    *out_resource = &record->self;
     *out_kind = CORE_RSRC_KIND_RESOURCE;
     return CORE_OK;
 }
@@ -789,14 +829,13 @@ static core_status_t _describe(
     core_task_record_t *record;
     core_fs_info_t info;
     uint32_t kind;
-    (void) job;
     if (resource == (void *) &_task_root) {
         info = (core_fs_info_t){.kind = CORE_RSRC_KIND_DIRECTORY};
         hal_lock_acquire(&_task_lock);
         for (record = core->task_registry; record != NULL; record = record->next)
             info.child_count++;
         hal_lock_release(&_task_lock);
-        return core_rsrc_copy_out(&info, sizeof(info), out_bytes, out_size);
+        return core_rsrc_copy_out(job, &info, sizeof(info), out_bytes, out_size);
     }
     kind = *(const uint32_t *) resource;
     if (kind == _TASK_RSRC_TASK) {
@@ -812,7 +851,7 @@ static core_status_t _describe(
         task_info.id = found->id;
         task_info.state = (uint32_t) _state(found);
         hal_lock_release(&_task_lock);
-        return core_rsrc_copy_out(&task_info, sizeof(task_info), out_bytes, out_size);
+        return core_rsrc_copy_out(job, &task_info, sizeof(task_info), out_bytes, out_size);
     }
     info = (core_fs_info_t){.kind = CORE_RSRC_KIND_DIRECTORY};
     if (kind == _TASK_RSRC_ARG) {
@@ -826,7 +865,7 @@ static core_status_t _describe(
         hal_lock_release(&_task_lock);
     } else
         return CORE_ERROR_NOT_FOUND;
-    return core_rsrc_copy_out(&info, sizeof(info), out_bytes, out_size);
+    return core_rsrc_copy_out(job, &info, sizeof(info), out_bytes, out_size);
 }
 
 static core_status_t _list(
@@ -845,15 +884,14 @@ static core_status_t _list(
     core_task_record_t *record;
     uint32_t kind = 0;
     uint32_t i;
-    (void) job;
     if (resource != (void *) &_task_root) {
         kind = *(const uint32_t *) resource;
         if (kind != _TASK_RSRC_ARGS && kind != _TASK_RSRC_RESOURCES)
             return CORE_ERROR_NOT_DIRECTORY;
     }
     if (max_bytes == 0)
-        return core_rsrc_copy_out(NULL, 0, out_bytes, out_size);
-    buffer = core_malloc(max_bytes);
+        return core_rsrc_copy_out(job, NULL, 0, out_bytes, out_size);
+    buffer = core_rsrc_job_alloc(job, max_bytes);
     if (buffer == NULL)
         return CORE_ERROR_NO_MEMORY;
     position = 0;
@@ -888,6 +926,7 @@ static core_status_t _list(
 }
 
 static core_status_t _read_arg(
+    core_rsrc_job_t *job,
     const _task_arg_t *arg,
     uint32_t op,
     const void *input,
@@ -905,12 +944,12 @@ static core_status_t _read_arg(
     memcpy(&offset, input, sizeof(offset));
     memcpy(&count, (const uint8_t *) input + sizeof(offset), sizeof(count));
     if (offset >= arg->size)
-        return core_rsrc_copy_out(NULL, 0, out_bytes, out_size);
+        return core_rsrc_copy_out(job, NULL, 0, out_bytes, out_size);
     if (count > arg->size - (uint32_t) offset)
         count = arg->size - (uint32_t) offset;
     if (count > max_bytes)
         return CORE_ERROR_OUT_OF_RANGE;
-    return core_rsrc_copy_out(arg->bytes + (uint32_t) offset, count, out_bytes, out_size);
+    return core_rsrc_copy_out(job, arg->bytes + (uint32_t) offset, count, out_bytes, out_size);
 }
 
 static core_status_t _control(
@@ -935,7 +974,7 @@ static core_status_t _control(
         return CORE_ERROR_INVALID_ARGUMENT;
     kind = *(const uint32_t *) resource;
     if (kind == _TASK_RSRC_ARG)
-        return _read_arg(resource, op, input, input_size, max_bytes, out_bytes, out_size);
+        return _read_arg(job, resource, op, input, input_size, max_bytes, out_bytes, out_size);
     if (kind == _TASK_RSRC_ARGS || kind == _TASK_RSRC_RESOURCES)
         return op == (uint32_t) CORE_FS_OP_READ ? CORE_ERROR_IS_DIRECTORY
                                                 : CORE_ERROR_NOT_SUPPORTED;
@@ -964,6 +1003,7 @@ static const core_rsrc_ops_t _task_ops = {
     .describe = _describe,
     .list = _list,
     .control = _control,
+    .release = _release,
 };
 
 core_status_t core_task_mount(core_t *core)

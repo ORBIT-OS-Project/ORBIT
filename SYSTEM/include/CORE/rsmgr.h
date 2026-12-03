@@ -50,19 +50,23 @@ typedef struct
 
 typedef enum { CORE_WAIT_ALL = 1u, CORE_WAIT_BLOCK = 2u } core_wait_flags_t;
 
-/* Native resource clients initialize a zeroed task with task->core set. */
 core_status_t core_rsrc_task_init(vm_task_t *task);
 void core_rsrc_task_destroy(vm_task_t *task);
 void core_rsrc_task_notify(vm_task_t *task);
 void core_rsrc_task_wait(vm_task_t *task, uint64_t deadline_ms);
+mem_arena_t *core_rsrc_task_scratch(vm_task_t *task);
 
 bool core_rsrc_job_yield(core_rsrc_job_t *job);
 bool core_rsrc_job_wait(core_rsrc_job_t *job);
 void core_rsrc_job_wake(core_rsrc_job_t *job);
 uint32_t core_rsrc_job_rights(const core_rsrc_job_t *job);
+void *core_rsrc_job_alloc(core_rsrc_job_t *job, size_t size);
 bool core_rsrc_task_is_active(const vm_task_t *task);
 core_status_t core_rsrc_call(
-    vm_task_t *task, const core_rsrc_request_t *request, core_rsrc_result_t *out_result);
+    vm_task_t *task,
+    const core_rsrc_request_t *request,
+    core_rsrc_result_t *out_result,
+    mem_arena_t *scratch);
 
 core_status_t core_rsrc_submit(
     vm_task_t *task, const core_rsrc_request_t *request, core_rsrc_sub_t *out_sub);
@@ -73,7 +77,11 @@ core_status_t core_rsrc_wait(
     uint32_t flags,
     core_status_t *statuses);
 core_status_t core_rsrc_take(
-    vm_task_t *task, core_rsrc_sub_t sub, uint32_t capacity, core_rsrc_result_t *out_result);
+    vm_task_t *task,
+    core_rsrc_sub_t sub,
+    uint32_t capacity,
+    core_rsrc_result_t *out_result,
+    mem_arena_t *scratch);
 
 typedef struct
 {
@@ -83,7 +91,6 @@ typedef struct
         const char *relative_path,
         void **out_resource,
         core_rsrc_kind_t *out_kind);
-    /* Output buffers belong to the manager, including on callback failure. */
     core_status_t (*describe)(
         core_rsrc_job_t *job, void *context, void *resource, void **out_bytes, uint32_t *out_size);
     core_status_t (*list)(
@@ -117,7 +124,7 @@ core_status_t core_rsrc_unmount(core_t *core, const char *path);
 void *core_rsrc_mount_context(core_t *core, const char *path, const core_rsrc_ops_t *ops);
 
 core_status_t core_rsrc_copy_out(
-    const void *bytes, uint32_t size, void **out_bytes, uint32_t *out_size);
+    core_rsrc_job_t *job, const void *bytes, uint32_t size, void **out_bytes, uint32_t *out_size);
 int core_rsrc_list_add(
     uint8_t *buffer,
     uint32_t capacity,

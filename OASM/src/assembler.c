@@ -120,13 +120,14 @@ static bool _number(
     return true;
 }
 
-static bool _string_bytes(arena_t *scratch, const char *text, unsigned char **out, size_t *out_size)
+static bool _string_bytes(
+    mem_arena_t *scratch, const char *text, unsigned char **out, size_t *out_size)
 {
     size_t length = strlen(text);
     size_t size = 0;
     if (length < 2 || text[0] != '"' || text[length - 1] != '"')
         return false;
-    unsigned char *bytes = arena_alloc(scratch, length);
+    unsigned char *bytes = mem_arena_alloc(scratch, length);
     if (bytes == NULL)
         return false;
     for (size_t i = 1; i + 1 < length; i++) {
@@ -161,7 +162,8 @@ static bool _string_bytes(arena_t *scratch, const char *text, unsigned char **ou
     return true;
 }
 
-static bool _integer_bytes(arena_t *scratch, const char *text, unsigned char **out, size_t *out_size)
+static bool _integer_bytes(
+    mem_arena_t *scratch, const char *text, unsigned char **out, size_t *out_size)
 {
     size_t digits, size, capacity;
     unsigned int base = 10;
@@ -182,7 +184,7 @@ static bool _integer_bytes(arena_t *scratch, const char *text, unsigned char **o
         value = (uint64_t) strtoull(digits_text, &end, magnitude_base);
         if (errno != 0 || *end != '\0' || end == digits_text || value > (uint64_t) INT64_MAX + 1u)
             return false;
-        unsigned char *bytes = arena_alloc(scratch, 8);
+        unsigned char *bytes = mem_arena_alloc(scratch, 8);
         if (bytes == NULL)
             return false;
         value = 0 - value;
@@ -203,10 +205,9 @@ static bool _integer_bytes(arena_t *scratch, const char *text, unsigned char **o
     if (digits == 0)
         return false;
     capacity = base == 16 ? (digits + 1) / 2 : base == 2 ? (digits + 7) / 8 : digits + 1;
-    unsigned char *bytes = arena_alloc(scratch, capacity);
+    unsigned char *bytes = mem_arena_alloc(scratch, capacity);
     if (bytes == NULL)
         return false;
-    memset(bytes, 0, capacity);
     size = base == 10 ? 1 : capacity;
     for (size_t i = 0; i < digits; i++) {
         int digit;
@@ -243,7 +244,7 @@ static bool _integer_bytes(arena_t *scratch, const char *text, unsigned char **o
 
 static oasm_status_t _constant_data(
     const ast_program_t *program,
-    arena_t *scratch,
+    mem_arena_t *scratch,
     const ast_t *binding,
     unsigned char **bytes,
     size_t *size)
@@ -261,7 +262,7 @@ static oasm_status_t _constant_data(
         uint64_t bits;
         if (!_number(program, value, 64, &bits))
             return oasm_error(value->token, "invalid float");
-        *bytes = arena_alloc(scratch, 8);
+        *bytes = mem_arena_alloc(scratch, 8);
         if (*bytes == NULL)
             return oasm_error(value->token, "out of memory");
         for (size_t i = 0; i < 8; i++)
@@ -276,13 +277,14 @@ static oasm_status_t _constant_data(
 static bool _constant_size(const ast_program_t *program, const ast_t *operand, uint32_t *out)
 {
     const ast_t *symbol = _symbol(program, operand->data.text);
-    arena_t scratch = arena_init();
+    mem_arena_t scratch;
+    mem_arena_init(&scratch, oasm_host_allocator());
     unsigned char *bytes;
     size_t size = 0;
     bool valid = symbol != NULL && symbol->type == AST_NODE_CONST
                  && _constant_data(program, &scratch, symbol, &bytes, &size).status == OASM_OK
                  && size <= UINT32_MAX;
-    arena_deinit(&scratch);
+    mem_arena_deinit(&scratch);
     *out = (uint32_t) size;
     return valid;
 }
@@ -438,7 +440,7 @@ static oasm_status_t _check_symbols(const ast_program_t *program)
 }
 
 static oasm_status_t _make_constants(
-    const ast_program_t *program, vm_emitter_t *app, arena_t *scratch)
+    const ast_program_t *program, vm_emitter_t *app, mem_arena_t *scratch)
 {
     for (const ast_t *node = program->first; node != NULL; node = node->next_sibling) {
         unsigned char *bytes;
@@ -686,7 +688,8 @@ oasm_status_t oasm_assemble_fragment(
 oasm_status_t assembler_build(const oasm_context_t *context, vm_emitter_t *app)
 {
     const ast_program_t *program = &context->program;
-    arena_t scratch = arena_init();
+    mem_arena_t scratch;
+    mem_arena_init(&scratch, oasm_host_allocator());
     oasm_status_t status;
     const ast_t *entry;
     unsigned char *name, *author;
@@ -704,6 +707,7 @@ oasm_status_t assembler_build(const oasm_context_t *context, vm_emitter_t *app)
     }
     if (!init_vm_emitter(
             app,
+            oasm_host_allocator(),
             (const char *) name,
             (const char *) author,
             program->version.major,
@@ -712,6 +716,7 @@ oasm_status_t assembler_build(const oasm_context_t *context, vm_emitter_t *app)
         goto done;
     }
     app->header->data.header.global_registers = program->globals;
+    set_stack_size(app, program->stack_size);
     status = _check_symbols(program);
     if (status.status != OASM_OK)
         goto done;
@@ -740,7 +745,7 @@ oasm_status_t assembler_build(const oasm_context_t *context, vm_emitter_t *app)
     }
     status = oasm_ok();
 done:
-    arena_deinit(&scratch);
+    mem_arena_deinit(&scratch);
     if (status.status != OASM_OK)
         free_vm_emitter(app);
     return status;

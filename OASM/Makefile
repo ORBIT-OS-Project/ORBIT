@@ -1,14 +1,13 @@
 CC := gcc
 SYSTEM_DIR ?= ../SYSTEM
 LIBS_DIR ?= ../LIBS
-CFLAGS := -Wall -Wextra -std=c99 -Iinclude -I$(SYSTEM_DIR)/include
+CFLAGS := -Wall -Wextra -std=c99 -Iinclude -I$(SYSTEM_DIR)/include -I$(LIBS_DIR)
 BUILD_DIR ?= build
 
 SRC_FILES := $(wildcard src/*.c) main.c
 OBJ_FILES := $(patsubst %.c,$(BUILD_DIR)/obj/%.o,$(SRC_FILES))
 LIB_OBJ := $(filter-out $(BUILD_DIR)/obj/main.o,$(OBJ_FILES))
-SYSTEM_SRC := $(SYSTEM_DIR)/src/VM/emitter.c $(SYSTEM_DIR)/src/CORE/memory.c
-SYSTEM_OBJ := $(patsubst $(SYSTEM_DIR)/src/%.c,$(BUILD_DIR)/obj-system/%.o,$(SYSTEM_SRC))
+SYSTEM_OBJ := $(BUILD_DIR)/obj-system/VM/emitter.o $(BUILD_DIR)/obj-libs/libmemory.o
 OASM_BIN := $(BUILD_DIR)/bin/oasm
 
 TEST_SRC := $(wildcard test/*_tests.c)
@@ -30,6 +29,10 @@ $(BUILD_DIR)/obj/%.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/obj-system/%.o: $(SYSTEM_DIR)/src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/obj-libs/%.o: $(LIBS_DIR)/%.c $(LIBS_DIR)/%.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 

@@ -1,7 +1,7 @@
 SYSTEM_DIR ?= ../SYSTEM
 OASM_DIR ?= ../OASM
 LIBS_DIR ?= ../LIBS
-CFLAGS := -std=c11 -g -fno-common -Wall -Wno-switch -iquote include -I$(SYSTEM_DIR)/include -I$(OASM_DIR)/include
+CFLAGS := -std=c11 -g -fno-common -Wall -Wno-switch -iquote include -I$(SYSTEM_DIR)/include -I$(OASM_DIR)/include -I$(LIBS_DIR)
 BUILD_DIR ?= build
 
 SRC_FILES := $(wildcard src/*.c)
@@ -9,8 +9,8 @@ OBJ_FILES := $(patsubst src/%.c,$(BUILD_DIR)/obj/%.o,$(SRC_FILES))
 OCC_BIN := $(BUILD_DIR)/bin/occ
 
 SYSTEM_SRC := $(wildcard $(SYSTEM_DIR)/src/*/*.c)
-SYSTEM_HEADERS := $(wildcard $(SYSTEM_DIR)/include/*/*.h) $(wildcard $(SYSTEM_DIR)/src/*/*.h)
-SYSTEM_OBJ := $(patsubst $(SYSTEM_DIR)/src/%.c,$(BUILD_DIR)/obj-system/%.o,$(SYSTEM_SRC))
+SYSTEM_HEADERS := $(wildcard $(SYSTEM_DIR)/include/*/*.h) $(wildcard $(SYSTEM_DIR)/src/*/*.h) $(LIBS_DIR)/libmemory.h
+SYSTEM_OBJ := $(patsubst $(SYSTEM_DIR)/src/%.c,$(BUILD_DIR)/obj-system/%.o,$(SYSTEM_SRC)) $(BUILD_DIR)/obj-libs/libmemory.o
 SYSTEM_LIB := $(BUILD_DIR)/lib/libsystem.a
 
 OASM_SRC := $(wildcard $(OASM_DIR)/src/*.c)
@@ -36,6 +36,10 @@ $(BUILD_DIR)/obj-oasm/%.o: $(OASM_DIR)/src/%.c $(OASM_HEADERS) $(SYSTEM_HEADERS)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/obj-system/%.o: $(SYSTEM_DIR)/src/%.c $(SYSTEM_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/obj-libs/%.o: $(LIBS_DIR)/%.c $(LIBS_DIR)/%.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 

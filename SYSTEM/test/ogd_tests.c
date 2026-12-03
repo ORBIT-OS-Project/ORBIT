@@ -37,7 +37,7 @@ static void _put_ogd_node(
 static void _open_test_surface(vm_task_t *task, core_rsrc_handle_t *edit, core_rsrc_handle_t *events)
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 1, 1, 0),
         INSTRUCTION0(VM_OPCODE_EXIT),
     };
@@ -52,7 +52,6 @@ static void _open_test_surface(vm_task_t *task, core_rsrc_handle_t *edit, core_r
     assert(
         _control_handle(task, root, GUI_SURFACE_OP_CREATE, &info, sizeof(info), 32, &path, &size)
         == CORE_OK);
-    core_free(path);
     assert(_open_path(task, "/surface/0", GUI_SURFACE_RIGHT_EDIT, edit) == CORE_OK);
     assert(_open_path(task, "/surface/0", GUI_SURFACE_RIGHT_EVENTS, events) == CORE_OK);
 }
@@ -63,7 +62,6 @@ static core_status_t _edit_document(
     void *output;
     uint32_t output_size;
     core_status_t status = _control_handle(task, handle, op, bytes, size, 0, &output, &output_size);
-    core_free(output);
     return status;
 }
 
@@ -83,7 +81,6 @@ static void _check_ogd_value(
     assert(size == expected_size);
     if (size != 0)
         assert(memcmp(output, value, size) == 0);
-    core_free(output);
 }
 
 TEST("Surface document edits are atomic and enforce edit and events rights")
@@ -221,6 +218,8 @@ TEST("OGD shrinks row children proportionally and clips scrollable overflow")
 {
     ogd_document_t *document = NULL;
     _ogd_events_t events = {0};
+    mem_freelist_t heap;
+    mem_freelist_init(&heap, _root());
     gfx_rect_t viewport = {4, 3, 36, 30};
     uint8_t request[512];
     uint32_t size = 0;
@@ -291,10 +290,11 @@ TEST("OGD shrinks row children proportionally and clips scrollable overflow")
             .width = {OGD_SEMANTIC_SIZE_FIXED, 24, 0},
             .height = {OGD_SEMANTIC_SIZE_FIXED, 8, 0}});
     assert(
-        ogd_document_control(&document, &events, GUI_SURFACE_OP_ATTACH, request, size, 0, NULL, NULL)
+        ogd_document_control(
+            &heap, NULL, &document, &events, GUI_SURFACE_OP_ATTACH, request, size, 0, NULL, NULL)
         == CORE_OK);
 
-    _ogd_box_t *boxes = ogd_document_layout(document, viewport, viewport);
+    _ogd_box_t *boxes = ogd_document_layout(_scratch(), document, viewport, viewport);
     assert(boxes != NULL);
     assert(boxes[2].area.width == 18 && boxes[4].area.width == 12);
     assert(boxes[2].area.x == boxes[1].inner.x);
@@ -302,14 +302,15 @@ TEST("OGD shrinks row children proportionally and clips scrollable overflow")
     assert(boxes[3].clip.width == 0 && boxes[3].clip.height == 0);
     assert(boxes[6].area.width == 24 && boxes[5].scroll_max[OGD_X] == 12);
     assert(boxes[6].clip.x == boxes[5].inner.x && boxes[6].clip.width == boxes[5].inner.width);
-    core_free(boxes);
-    ogd_document_destroy(document);
+    mem_freelist_deinit(&heap);
 }
 
 TEST("OGD reflows wrapped text when its resolved width changes")
 {
     ogd_document_t *document = NULL;
     _ogd_events_t events = {0};
+    mem_freelist_t heap;
+    mem_freelist_init(&heap, _root());
     const char label[] = "WW WW WW";
     const int word_width = gfx_text_width("WW");
     gfx_rect_t viewport = {0, 0, gfx_text_width(label), 100};
@@ -345,17 +346,17 @@ TEST("OGD reflows wrapped text when its resolved width changes")
     memcpy(request + size, label, sizeof(label) - 1);
     size += sizeof(label) - 1;
     assert(
-        ogd_document_control(&document, &events, GUI_SURFACE_OP_ATTACH, request, size, 0, NULL, NULL)
+        ogd_document_control(
+            &heap, NULL, &document, &events, GUI_SURFACE_OP_ATTACH, request, size, 0, NULL, NULL)
         == CORE_OK);
 
     char title[8];
     ogd_document_title(document, title, sizeof(title));
     assert(strcmp(title, "Wrap") == 0);
-    _ogd_box_t *boxes = ogd_document_layout(document, viewport, viewport);
+    _ogd_box_t *boxes = ogd_document_layout(_scratch(), document, viewport, viewport);
     assert(boxes != NULL && boxes[1].area.width == word_width);
     int wrapped_height = boxes[1].area.height;
     assert(boxes[0].area.height == wrapped_height);
-    core_free(boxes);
 
     size = 0;
     _put_word(request, &size, OGD_UPDATE_WIDTH);
@@ -366,15 +367,15 @@ TEST("OGD reflows wrapped text when its resolved width changes")
         (ogd_node_t){
             .type = OGD_NODE_TEXT, .id = 10, .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100, 0}});
     assert(
-        ogd_document_control(&document, &events, GUI_SURFACE_OP_UPDATE, request, size, 0, NULL, NULL)
+        ogd_document_control(
+            &heap, NULL, &document, &events, GUI_SURFACE_OP_UPDATE, request, size, 0, NULL, NULL)
         == CORE_OK);
 
-    boxes = ogd_document_layout(document, viewport, viewport);
+    boxes = ogd_document_layout(_scratch(), document, viewport, viewport);
     assert(boxes != NULL && boxes[1].area.width == viewport.width);
     assert(boxes[1].area.height > 0 && boxes[1].area.height < wrapped_height);
     assert(boxes[0].area.height == boxes[1].area.height);
-    core_free(boxes);
-    ogd_document_destroy(document);
+    mem_freelist_deinit(&heap);
 }
 
 TEST("OGD routes captured pointer and keyboard input through clipped controls")
@@ -547,13 +548,11 @@ TEST("OGD reports interactions and discards events from a replaced subtree")
             &output_size)
         == CORE_OK);
     assert(output_size == 2 * sizeof(ogd_event_t) && memcmp(output, expected, output_size) == 0);
-    core_free(output);
     assert(
         _control_handle(
             &task, events, GUI_SURFACE_OP_READ_EVENTS, NULL, 0, sizeof(expected), &output, &output_size)
         == CORE_OK);
     assert(output_size == sizeof(ogd_event_t) && memcmp(output, expected + 2, output_size) == 0);
-    core_free(output);
     _check_ogd_value(&task, events, id, "ab", 2);
 
     for (unsigned i = 0; i < OGD_EVENT_CAPACITY + 3u; ++i)
@@ -568,6 +567,5 @@ TEST("OGD reports interactions and discards events from a replaced subtree")
         assert(batch[i].type == OGD_EVENT_ACTIVATE && batch[i].id == id);
     assert(
         batch[OGD_EVENT_CAPACITY].type == OGD_EVENT_OVERFLOW && batch[OGD_EVENT_CAPACITY].id == 0);
-    core_free(output);
     _destroy(&task);
 }

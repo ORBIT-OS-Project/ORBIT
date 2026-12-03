@@ -94,6 +94,7 @@ typedef struct
     const char *author;
     uint32_t major;
     uint32_t minor;
+    uint32_t stack_size;
 } package_metadata_t;
 
 void link_objects(object_t *objects, vm_emitter_t *app, const package_metadata_t *metadata);

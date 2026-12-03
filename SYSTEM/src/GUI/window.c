@@ -327,8 +327,11 @@ static _gui_window_t *_allocate_window(_desktop_t *desktop)
         int capacity = desktop->window_capacity == 0 ? 4 : desktop->window_capacity * 2;
         if ((size_t) capacity > SIZE_MAX / sizeof(_gui_window_t))
             return NULL;
-        _gui_window_t *windows
-            = core_realloc(desktop->windows, (size_t) capacity * sizeof(*windows));
+        _gui_window_t *windows = mem_resize(
+            core_allocator(desktop->client.core),
+            desktop->windows,
+            (size_t) desktop->window_capacity * sizeof(*windows),
+            (size_t) capacity * sizeof(*windows));
         if (windows == NULL)
             return NULL;
         desktop->windows = windows;
@@ -511,7 +514,7 @@ bool gui_window_sync_surfaces(_desktop_t *desktop)
     bool ok = true;
     size_t i;
     int index;
-    if (!gui_surface_snapshot(desktop->client.core, &revision, &views, &count))
+    if (!gui_surface_snapshot(desktop->client.core, &desktop->frame, &revision, &views, &count))
         return false;
     if (revision == desktop->surface_revision)
         return true;
@@ -550,7 +553,6 @@ bool gui_window_sync_surfaces(_desktop_t *desktop)
             _end_window_action(desktop);
             ok = _open_window(desktop, &views[i]);
         }
-    core_free(views);
     return ok;
 }
 

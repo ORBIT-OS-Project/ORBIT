@@ -4,7 +4,7 @@
 
 TEST("Recursive fibonacci computes fib(30)")
 {
-    enum { MAIN = 8, FIB = 20, RECURSE = 30 };
+    enum { MAIN = 9, FIB = 21, RECURSE = 31 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 1, 7, 0),
@@ -28,6 +28,6 @@ TEST("Recursive fibonacci computes fib(30)")
 
     assert(task.current_function == BYTE_OFFSET(MAIN));
     assert(task.locals[0] == 832040u);
-    assert(task.frame_count == 0u);
+    assert(task.frame_top == task.frames);
     _destroy(&task);
 }

@@ -17,16 +17,14 @@ bool gui_display_control(_desktop_t *desktop, uint32_t command, const void *inpu
            .command = command,
            .bytes = input,
            .byte_count = size};
-    bool ok = core_rsrc_call(&desktop->client, &request, &result) == CORE_OK;
-    core_free(result.bytes);
-    return ok;
+    return core_rsrc_call(&desktop->client, &request, &result, NULL) == CORE_OK;
 }
 
 static bool _open_device(_desktop_t *desktop, const char *path, core_rsrc_handle_t *handle)
 {
     core_rsrc_result_t result;
     core_rsrc_request_t request = {.op = CORE_RSRC_OPEN, .path = path, .rights = 1};
-    if (core_rsrc_call(&desktop->client, &request, &result) != CORE_OK)
+    if (core_rsrc_call(&desktop->client, &request, &result, NULL) != CORE_OK)
         return false;
     *handle = result.handle;
     return true;
@@ -37,7 +35,7 @@ bool gui_desktop_open_app(
 {
     core_rsrc_request_t request = {.op = CORE_RSRC_OPEN, .rights = CORE_FS_RIGHT_READ, .path = path};
     core_rsrc_result_t result;
-    core_status_t status = core_rsrc_call(&desktop->client, &request, &result);
+    core_status_t status = core_rsrc_call(&desktop->client, &request, &result, NULL);
     if (status == CORE_ERROR_NOT_FOUND && fallback_title != NULL)
         return gui_surface_create_native(
             &desktop->client,
@@ -48,7 +46,7 @@ bool gui_desktop_open_app(
         return false;
     bool launched = gui_surface_spawn(&desktop->client, result.handle, number);
     request = (core_rsrc_request_t){.op = CORE_RSRC_CLOSE, .handle = result.handle};
-    core_rsrc_call(&desktop->client, &request, &result);
+    core_rsrc_call(&desktop->client, &request, &result, NULL);
     return launched;
 }
 
@@ -61,7 +59,7 @@ static bool _read_input(_desktop_t *desktop, core_rsrc_handle_t handle)
            .handle = handle,
            .command = INPUT_OP_READ,
            .max_bytes = UINT32_MAX};
-    if (core_rsrc_call(&desktop->client, &request, &result) != CORE_OK)
+    if (core_rsrc_call(&desktop->client, &request, &result, &desktop->frame) != CORE_OK)
         return false;
     if (handle == desktop->mouse) {
         int old_x = desktop->pointer_x, old_y = desktop->pointer_y;
@@ -80,7 +78,6 @@ static bool _read_input(_desktop_t *desktop, core_rsrc_handle_t handle)
         for (i = 0; i < result.byte_count / sizeof(*events); ++i)
             gui_window_key(desktop, events[i]);
     }
-    core_free(result.bytes);
     return true;
 }
 
@@ -89,6 +86,7 @@ static bool _desktop_loop(_desktop_t *desktop)
     core_t *core = desktop->client.core;
 
     while (core_is_running(core)) {
+        mem_arena_reset(&desktop->frame);
         if (!_read_input(desktop, desktop->mouse) || !_read_input(desktop, desktop->keyboard))
             return !core_is_running(core);
         if (!core_is_running(core))
@@ -109,7 +107,7 @@ bool gui_desktop_launch(core_t *core, const char *display_path)
     _desktop_t desktop;
     const display_settings_t *settings;
     size_t rows, allocation;
-    core_rsrc_result_t result = {0};
+    core_rsrc_result_t result;
     core_rsrc_request_t request;
     bool success = false;
 
@@ -117,6 +115,7 @@ bool gui_desktop_launch(core_t *core, const char *display_path)
         return false;
     memset(&desktop, 0, sizeof(desktop));
     desktop.client.core = core;
+    mem_arena_init(&desktop.frame, core_allocator(core));
     if (core_rsrc_task_init(&desktop.client) != CORE_OK)
         return false;
     if (!_open_device(&desktop, display_path, &desktop.display)
@@ -128,7 +127,7 @@ bool gui_desktop_launch(core_t *core, const char *display_path)
         .handle = desktop.display,
         .command = DISPLAY_OP_MODE_INFO,
         .max_bytes = sizeof(*settings)};
-    if (core_rsrc_call(&desktop.client, &request, &result) != CORE_OK
+    if (core_rsrc_call(&desktop.client, &request, &result, &desktop.frame) != CORE_OK
         || result.byte_count != sizeof(*settings))
         goto cleanup;
     settings = result.bytes;
@@ -145,10 +144,10 @@ bool gui_desktop_launch(core_t *core, const char *display_path)
     if (settings->pitch > (SIZE_MAX - allocation) / rows)
         goto cleanup;
     allocation += settings->pitch * rows;
-    desktop.transfer = core_malloc(allocation);
+    desktop.transfer = mem_alloc(core_allocator(core), allocation);
+    desktop.transfer_size = allocation;
     if (desktop.transfer == NULL)
         goto cleanup;
-    memset(desktop.transfer, 0, allocation);
     if (!gfx_framebuffer_init(
             &desktop.screen, settings, desktop.transfer + sizeof(uint64_t) + settings->pitch))
         goto cleanup;
@@ -165,9 +164,12 @@ bool gui_desktop_launch(core_t *core, const char *display_path)
     success = _desktop_loop(&desktop);
     gui_surface_unmount(core);
 cleanup:
-    core_free(result.bytes);
     core_rsrc_task_destroy(&desktop.client);
-    core_free(desktop.transfer);
-    core_free(desktop.windows);
+    mem_arena_deinit(&desktop.frame);
+    mem_free(core_allocator(core), desktop.transfer, desktop.transfer_size);
+    mem_free(
+        core_allocator(core),
+        desktop.windows,
+        (size_t) desktop.window_capacity * sizeof(*desktop.windows));
     return success;
 }

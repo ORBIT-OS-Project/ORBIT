@@ -6,6 +6,7 @@
 #ifndef CORE_H
 #define CORE_H
 
+#include <libmemory.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -32,20 +33,23 @@ typedef uint32_t core_task_id_t;
 struct _core
 {
     bool running;
+    mem_allocator_t allocator;
     core_rsrc_worker_t *rsrc_workers;
     struct _core_rsrc_mount *rsrc_mounts;
+    mem_pool_t rsrc_handles;
+    mem_pool_t rsrc_jobs;
+    mem_pool_t rsrc_workers_pool;
     core_task_id_t next_task_id;
     struct _core_task_record *task_registry;
+    mem_pool_t task_records;
+    mem_pool_t tasks;
 };
 
-bool core_init(core_t *core);
+bool core_init(core_t *core, mem_allocator_t allocator);
 void core_deinit(core_t *core);
 
 bool core_is_running(const core_t *core);
 void core_stop(core_t *core);
-
-void *core_malloc(size_t size);
-void core_free(void *pointer);
-void *core_realloc(void *pointer, size_t size);
+mem_allocator_t core_allocator(const core_t *core);
 
 #endif

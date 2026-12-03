@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0
  */
 
-#include <CORE/memory.h>
 #include <VM/emitter.h>
+#include <libmemory.h>
 #include <string.h>
 
 static void _link_app(vm_emitter_t *app, vm_emit_block_t *block)
@@ -26,7 +26,7 @@ static void _link_code(vm_emit_block_t *func, vm_emit_block_t *block, uint32_t i
 static vm_emit_block_t *_new_code(vm_emitter_t *app, vm_emit_block_type_t type)
 {
     vm_emit_block_t *block;
-    block = arena_alloc(&app->arena, sizeof(*block));
+    block = mem_arena_alloc(&app->arena, sizeof(*block));
     if (block == NULL)
         return NULL;
     block->type = type;
@@ -37,7 +37,7 @@ static vm_emit_block_t *_new_code(vm_emitter_t *app, vm_emit_block_type_t type)
 
 vm_emit_block_t *new_vm_constant(vm_emitter_t *app, const void *data, size_t size)
 {
-    vm_emit_block_t *constant = arena_alloc(&app->arena, sizeof(*constant) + size);
+    vm_emit_block_t *constant = mem_arena_alloc(&app->arena, sizeof(*constant) + size);
     if (constant == NULL)
         return NULL;
     constant->type = VM_EMIT_CONSTANT;
@@ -57,7 +57,7 @@ vm_emit_block_t *new_vm_function(
     vm_emit_block_t *function, *name_constant = new_vm_constant(app, name, strlen(name));
     if (name_constant == NULL)
         return NULL;
-    function = arena_alloc(&app->arena, sizeof(*function));
+    function = mem_arena_alloc(&app->arena, sizeof(*function));
     if (function == NULL)
         return NULL;
     function->type = VM_EMIT_FUNCTION;
@@ -77,6 +77,11 @@ vm_emit_block_t *new_vm_function(
 void set_entry_point(vm_emitter_t *app, vm_emit_block_t *function)
 {
     app->header->data.header.entrypoint = function;
+}
+
+void set_stack_size(vm_emitter_t *app, uint32_t size)
+{
+    app->header->data.header.stack_size = size;
 }
 
 vm_emit_block_t *push_vm_word(vm_emitter_t *app, vm_emit_block_t *function, uint32_t word)
@@ -113,19 +118,21 @@ vm_emit_block_t *push_vm_address(
 
 bool init_vm_emitter(
     vm_emitter_t *program,
+    mem_allocator_t allocator,
     const char *name,
     const char *author,
     uint32_t version_major,
     uint32_t version_minor)
 {
-    vm_emit_block_t *header = arena_alloc(&program->arena, sizeof(*header));
+    vm_emit_block_t *header;
+
+    *program = (vm_emitter_t){0};
+    mem_arena_init(&program->arena, allocator);
+    header = mem_arena_alloc(&program->arena, sizeof(*header));
     if (header == NULL)
         return false;
-
-    *program = (vm_emitter_t){
-        .header = header,
-        .tail = header,
-    };
+    program->header = header;
+    program->tail = header;
     *header = (vm_emit_block_t){
         .type = VM_EMIT_HEADER,
         .data = {
@@ -136,6 +143,7 @@ bool init_vm_emitter(
                 .version_major = version_major,
                 .version_minor = version_minor,
                 .global_registers = 0,
+                .stack_size = 0,
             },
         },
         .location = 0,
@@ -152,7 +160,7 @@ bool init_vm_emitter(
 
 void free_vm_emitter(vm_emitter_t *program)
 {
-    arena_deinit(&program->arena);
+    mem_arena_deinit(&program->arena);
     *program = (vm_emitter_t){0};
 }
 
@@ -179,7 +187,7 @@ static size_t _layout(vm_emitter_t *app, size_t *constants_end)
         entry->location = (uint32_t) cursor;
         cursor += sizeof(uint32_t) + entry->data.constant.size;
     }
-    cursor = ALIGN_TO(cursor, sizeof(uint32_t));
+    cursor = MEM_ALIGN_TO(cursor, sizeof(uint32_t));
     *constants_end = cursor;
     for (entry = app->header->next; entry != NULL; entry = entry->next) {
         if (entry->type != VM_EMIT_FUNCTION)
@@ -212,7 +220,7 @@ static size_t _layout(vm_emitter_t *app, size_t *constants_end)
             code->data.address.relocated_address = relocated_address;
         }
     }
-    return ALIGN_TO(cursor, sizeof(uint32_t));
+    return MEM_ALIGN_TO(cursor, sizeof(uint32_t));
 }
 
 bool emit_vm_bytecode(vm_emitter_t *app, void *buffer, size_t buf_len, size_t *out_written)
@@ -241,6 +249,7 @@ bool emit_vm_bytecode(vm_emitter_t *app, void *buffer, size_t buf_len, size_t *o
         .version_major = meta->version_major,
         .version_minor = meta->version_minor,
         .global_regs = meta->global_registers,
+        .stack_size = meta->stack_size,
         .constants_size = (uint32_t) (constants_end - sizeof(header)),
     };
 

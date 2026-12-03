@@ -11,13 +11,12 @@
 
 #define VM_HEADER_SIZE ((uint32_t) sizeof(vm_header_t))
 #define VM_WORD_SIZE ((uint32_t) sizeof(uint32_t))
-#define VM_MAX_STACK_WORDS ((VM_HEAP_BASE - VM_STACK_BASE) / VM_WORD_SIZE)
 #define _MAX_HEAP_SIZE (UINT32_MAX - VM_HEAP_BASE + 1u)
 #define _HEAP_NONE UINT32_MAX
 #define _HEAP_HEADER 8u
 #define _HEAP_MIN 16u
 #define _HEAP_USED 1u
-#define _HEAP_GROWTH 4096u
+#define _FRAME_WORDS ((uint32_t) (sizeof(vm_frame_t) / VM_WORD_SIZE))
 
 typedef struct
 {
@@ -118,10 +117,9 @@ bool vm_verify(vm_task_t *task)
 
     if (header->constants_size % VM_WORD_SIZE != 0u)
         return false;
-    task->marks = core_malloc(2u * (size_t) _marks_size(task));
+    task->marks = mem_arena_alloc(&task->arena, 2u * (size_t) _marks_size(task));
     if (task->marks == NULL)
         return false;
-    memset(task->marks, 0, 2u * (size_t) _marks_size(task));
     for (pass = 0; pass < 2u; pass++) {
         for (offset = VM_HEADER_SIZE + header->constants_size; offset < task->program_size;
              offset = end) {
@@ -154,23 +152,38 @@ bool vm_verify(vm_task_t *task)
     return _function_target(task, header->entry_point);
 }
 
-static bool _grow_stack(vm_task_t *task, uint64_t required)
+bool vm_init_memory(vm_task_t *task)
 {
-    uint64_t size = (uint64_t) task->stack_size * 2u;
-    uint32_t *stack;
-    if (required > VM_MAX_STACK_WORDS)
+    const vm_header_t *header = (const vm_header_t *) task->program;
+    uint32_t stack_size = header->stack_size != 0u ? header->stack_size : VM_DEFAULT_STACK_SIZE;
+    task->stack_size = MEM_ALIGN_TO(stack_size, (uint32_t) sizeof(vm_frame_t));
+    task->stack = mem_alloc(task->core->allocator, task->stack_size);
+    task->globals_size = header->global_regs;
+    task->globals = mem_arena_alloc(&task->arena, (size_t) task->globals_size * sizeof(uint32_t));
+    if (task->stack == NULL || task->globals == NULL)
         return false;
-    if (size < required)
-        size = required;
-    if (size > VM_MAX_STACK_WORDS)
-        size = VM_MAX_STACK_WORDS;
-    stack = core_realloc(task->stack, (size_t) size * sizeof(uint32_t));
-    if (stack == NULL)
-        return false;
-    task->stack = stack;
-    task->stack_size = (uint32_t) size;
-    task->locals = &stack[task->frame_pointer];
+    task->locals = task->stack;
+    task->frames = (vm_frame_t *) ((uint8_t *) task->stack + task->stack_size);
+    task->frame_top = task->frames;
     return true;
+}
+
+void vm_release_memory(vm_task_t *task)
+{
+    mem_free(task->core->allocator, task->stack, task->stack_size);
+    task->stack = NULL;
+    task->locals = NULL;
+    task->frames = NULL;
+    task->frame_top = NULL;
+    for (uint32_t page = 0; page < task->heap_size / MEM_PAGE_SIZE; page++)
+        mem_free(task->core->allocator, task->heap_pages[page], MEM_PAGE_SIZE);
+    mem_free(
+        task->core->allocator,
+        task->heap_pages,
+        (size_t) task->heap_page_capacity * sizeof(*task->heap_pages));
+    task->heap_pages = NULL;
+    task->heap_page_capacity = 0;
+    task->heap_size = 0;
 }
 
 VM_INLINE void _zero_locals(uint32_t *dst, uint32_t count)
@@ -188,36 +201,17 @@ VM_INLINE void _zero_locals(uint32_t *dst, uint32_t count)
         dst[2] = 0;
 }
 
-static bool _grow_frames(vm_task_t *task)
-{
-    uint32_t capacity = task->frame_capacity != 0u ? task->frame_capacity * 2u : 16u;
-    vm_frame_t *frames;
-    if (task->frame_capacity > UINT32_MAX / 2u / sizeof(vm_frame_t))
-        return false;
-    frames = core_realloc(task->frames, (size_t) capacity * sizeof(vm_frame_t));
-    if (frames == NULL)
-        return false;
-    task->frames = frames;
-    task->frame_capacity = capacity;
-    return true;
-}
-
-static bool _grow(vm_task_t *task, uint64_t required)
-{
-    return (required < task->stack_size || _grow_stack(task, required))
-           && (task->frame_count < task->frame_capacity || _grow_frames(task));
-}
-
 VM_INLINE bool _call_function(vm_task_t *task, uint32_t function, uint32_t base, uint32_t return_ip)
 {
     vm_func_header_t *func = (vm_func_header_t *) ((uint8_t *) task->program + function);
     uint32_t frame_pointer = task->frame_pointer + base;
-    uint64_t end = (uint64_t) frame_pointer + func->regs;
+    uint32_t room = (uint32_t) ((uint32_t *) task->frame_top - task->stack) - frame_pointer;
+    uint32_t end;
 
-    if (VM_UNLIKELY(end >= task->stack_size || task->frame_count == task->frame_capacity)
-        && !_grow(task, end))
+    if (VM_UNLIKELY(room < _FRAME_WORDS || func->regs > room - _FRAME_WORDS))
         return false;
-    task->frames[task->frame_count++] = (vm_frame_t){
+    end = frame_pointer + func->regs;
+    *--task->frame_top = (vm_frame_t){
         task->frame_pointer,
         (uint32_t) ((uintptr_t) task->function - (uintptr_t) task->program),
         return_ip,
@@ -238,9 +232,9 @@ VM_INLINE bool _call_function(vm_task_t *task, uint32_t function, uint32_t base,
 VM_INLINE bool _ret_function(vm_task_t *task)
 {
     const vm_frame_t *frame;
-    if (task->frame_count == 0u)
+    if (task->frame_top == task->frames)
         return false;
-    frame = &task->frames[--task->frame_count];
+    frame = task->frame_top++;
     task->frame_pointer = frame->frame_pointer;
     task->locals = &task->stack[frame->frame_pointer];
     task->function = (vm_func_header_t *) ((uint8_t *) task->program + frame->function);
@@ -249,14 +243,27 @@ VM_INLINE bool _ret_function(vm_task_t *task)
     return true;
 }
 
+VM_INLINE uint8_t *_heap_pointer(const vm_task_t *task, uint32_t offset)
+{
+    return task->heap_pages[offset / MEM_PAGE_SIZE] + offset % MEM_PAGE_SIZE;
+}
+
+VM_INLINE bool _heap_range(const vm_task_t *task, uint32_t offset, uint32_t size)
+{
+    return offset <= task->heap_size && size <= task->heap_size - offset;
+}
+
 VM_INLINE uint8_t *_memory(const vm_task_t *task, uint32_t address, uint32_t size, bool write)
 {
     uint8_t *base;
     uint32_t offset, limit;
     if (address >= VM_HEAP_BASE) {
-        base = task->heap;
         offset = address - VM_HEAP_BASE;
-        limit = task->heap_size;
+        if (!_heap_range(task, offset, size) || size > MEM_PAGE_SIZE - offset % MEM_PAGE_SIZE)
+            return NULL;
+        if (offset == task->heap_size)
+            return offset == 0u ? (uint8_t *) task->frames : _heap_pointer(task, offset - 1u) + 1u;
+        return _heap_pointer(task, offset);
     } else if (address >= VM_STACK_BASE) {
         base = (uint8_t *) task->stack;
         offset = address - VM_STACK_BASE;
@@ -426,21 +433,118 @@ VM_INLINE uint8_t *_memory(const vm_task_t *task, uint32_t address, uint32_t siz
             t.current_instruction += words * VM_WORD_SIZE; \
     })
 
+typedef struct
+{
+    uint32_t address;
+    uint32_t size;
+    uint8_t *direct;
+} _guest_buffer_t;
+
+static bool _guest_buffer(
+    const vm_task_t *task, uint32_t address, uint32_t size, bool write, _guest_buffer_t *buffer)
+{
+    *buffer = (_guest_buffer_t){address, size, _memory(task, address, size, write)};
+    return buffer->direct != NULL
+           || (address >= VM_HEAP_BASE && _heap_range(task, address - VM_HEAP_BASE, size));
+}
+
+static bool _reg_buffer(const vm_task_t *task, uint32_t reg, bool write, _guest_buffer_t *buffer)
+{
+    return _guest_buffer(task, task->locals[reg], task->locals[reg + 1u], write, buffer);
+}
+
+static uint8_t *_buffer_pointer(const vm_task_t *task, const _guest_buffer_t *buffer, uint32_t offset)
+{
+    return buffer->direct != NULL ? buffer->direct + offset
+                                  : _heap_pointer(task, buffer->address - VM_HEAP_BASE + offset);
+}
+
+static uint32_t _buffer_chunk(
+    const _guest_buffer_t *buffer, uint32_t offset, uint32_t size, bool reverse)
+{
+    if (buffer->direct == NULL) {
+        uint32_t page_offset = (buffer->address + offset) % MEM_PAGE_SIZE;
+        uint32_t available = reverse ? page_offset + 1u : MEM_PAGE_SIZE - page_offset;
+        if (size > available)
+            return available;
+    }
+    return size;
+}
+
+static void _buffer_move(
+    const vm_task_t *task,
+    const _guest_buffer_t *destination,
+    const _guest_buffer_t *source,
+    uint32_t size,
+    bool reverse)
+{
+    for (uint32_t copied = 0; copied < size;) {
+        uint32_t edge = reverse ? size - copied - 1u : copied;
+        uint32_t count = _buffer_chunk(source, edge, size - copied, reverse);
+        count = _buffer_chunk(destination, edge, count, reverse);
+        uint32_t offset = reverse ? size - copied - count : copied;
+        memmove(
+            _buffer_pointer(task, destination, offset),
+            _buffer_pointer(task, source, offset),
+            count);
+        copied += count;
+    }
+}
+
+static bool _copy_guest(vm_task_t *task, uint32_t dst, uint32_t src, uint32_t size)
+{
+    _guest_buffer_t destination, source;
+    if (!_guest_buffer(task, dst, size, true, &destination)
+        || !_guest_buffer(task, src, size, false, &source))
+        return false;
+    _buffer_move(task, &destination, &source, size, dst > src && dst - src < size);
+    return true;
+}
+
+VM_INLINE bool _scalar_access(
+    const vm_task_t *task, uint32_t address, uint32_t *reg, uint32_t width, bool load)
+{
+    uint8_t *bytes;
+    if (address >= VM_HEAP_BASE) {
+        uint32_t offset = address - VM_HEAP_BASE;
+        uint32_t first = MEM_PAGE_SIZE - offset % MEM_PAGE_SIZE;
+        if (VM_UNLIKELY(offset >= task->heap_size))
+            return false;
+        bytes = _heap_pointer(task, offset);
+        if (VM_UNLIKELY(width > first)) {
+            if (width > task->heap_size - offset)
+                return false;
+            uint8_t *tail = _heap_pointer(task, offset + first);
+            if (load) {
+                memcpy(reg, bytes, first);
+                memcpy((uint8_t *) reg + first, tail, width - first);
+            } else {
+                memcpy(bytes, reg, first);
+                memcpy(tail, (const uint8_t *) reg + first, width - first);
+            }
+            return true;
+        }
+    } else {
+        bytes = _memory(task, address, width, !load);
+        if (bytes == NULL)
+            return false;
+    }
+    if (load && width == 1u)
+        *reg = bytes[0];
+    else if (load)
+        memmove(reg, bytes, width);
+    else
+        memmove(bytes, reg, width);
+    return true;
+}
+
 #define _MEMORY_ACCESS(op, width, load) \
     _INSTRUCTION_CASE(op, 4, { \
-        uint8_t *bytes; \
         op1 = _IP_WORD(1); \
         op2 = _IP_WORD(2); \
         op3 = _IP_WORD(3); \
-        bytes = _memory(&t, t.locals[op1] + t.locals[op2], (width), !(load)); \
-        if (bytes == NULL) \
+        if (!_scalar_access(&t, t.locals[op1] + t.locals[op2], &t.locals[op3], (width), (load))) \
             goto _vm_done; \
-        if ((load) && (width) == 1) \
-            t.locals[op3] = bytes[0]; \
-        else if (load) \
-            memmove(&t.locals[op3], bytes, (width)); \
-        else \
-            memmove(bytes, &t.locals[op3], (width)); \
     })
 
 static _heap_block_t *_heap_block(const vm_task_t *task, uint32_t offset)
@@ -448,32 +552,39 @@ static _heap_block_t *_heap_block(const vm_task_t *task, uint32_t offset)
     if (offset % _HEAP_HEADER != 0u || task->heap_size < _HEAP_HEADER
         || offset > task->heap_size - _HEAP_HEADER)
         return NULL;
-    return (_heap_block_t *) (task->heap + offset);
+    return (_heap_block_t *) _heap_pointer(task, offset);
+}
+
+static uint32_t _heap_block_size_flags(const vm_task_t *task, uint32_t offset)
+{
+    _heap_block_t *block = _heap_block(task, offset);
+    uint32_t flags, size;
+    if (block == NULL)
+        return 0u;
+    flags = block->size;
+    size = flags & ~_HEAP_USED;
+    if (size < _HEAP_MIN || size % _HEAP_HEADER != 0u
+        || size > task->heap_size - _HEAP_HEADER - offset)
+        return 0u;
+    return flags;
 }
 
 static uint32_t _heap_extent(const vm_task_t *task, uint32_t offset)
 {
-    _heap_block_t *block = _heap_block(task, offset);
-    uint32_t size;
-    if (block == NULL)
-        return 0u;
-    size = block->size & ~_HEAP_USED;
-    if (size < _HEAP_MIN || size % _HEAP_HEADER != 0u
-        || size > task->heap_size - _HEAP_HEADER - offset)
-        return 0u;
-    return size;
+    return _heap_block_size_flags(task, offset) & ~_HEAP_USED;
 }
 
-static bool _heap_is_free(const vm_task_t *task, uint32_t offset)
+static uint32_t _heap_free_extent(const vm_task_t *task, uint32_t offset)
 {
-    return _heap_extent(task, offset) != 0u && !(_heap_block(task, offset)->size & _HEAP_USED);
+    uint32_t size = _heap_block_size_flags(task, offset);
+    return size & _HEAP_USED ? 0u : size;
 }
 
 static uint32_t *_heap_links(const vm_task_t *task, uint32_t offset)
 {
     if (_heap_extent(task, offset) == 0u)
         return NULL;
-    return (uint32_t *) (task->heap + offset + _HEAP_HEADER);
+    return (uint32_t *) _heap_pointer(task, offset + _HEAP_HEADER);
 }
 
 static void _heap_unlink(vm_task_t *task, uint32_t offset)
@@ -494,14 +605,13 @@ static void _heap_release(vm_task_t *task, uint32_t offset)
     _heap_block_t *block = _heap_block(task, offset), *next;
     uint32_t size = block->size, neighbour, *links, *head;
 
-    if (_heap_is_free(task, offset + size)) {
-        neighbour = _heap_extent(task, offset + size);
+    neighbour = _heap_free_extent(task, offset + size);
+    if (neighbour != 0u) {
         _heap_unlink(task, offset + size);
         size += neighbour;
     }
     if (block->previous != 0u && block->previous <= offset
-        && _heap_extent(task, offset - block->previous) == block->previous
-        && _heap_is_free(task, offset - block->previous)) {
+        && _heap_free_extent(task, offset - block->previous) == block->previous) {
         neighbour = block->previous;
         offset -= neighbour;
         _heap_unlink(task, offset);
@@ -524,8 +634,8 @@ static void _heap_release(vm_task_t *task, uint32_t offset)
 static void _heap_split(vm_task_t *task, uint32_t offset, uint32_t need)
 {
     _heap_block_t *block = _heap_block(task, offset), *rest;
-    uint32_t size = block->size & ~_HEAP_USED;
-    if (size - need < _HEAP_MIN)
+    uint32_t size = _heap_extent(task, offset);
+    if (size < need || size - need < _HEAP_MIN)
         return;
     block->size = need | _HEAP_USED;
     rest = _heap_block(task, offset + need);
@@ -534,27 +644,54 @@ static void _heap_split(vm_task_t *task, uint32_t offset, uint32_t need)
     _heap_release(task, offset + need);
 }
 
+static bool _heap_add_pages(vm_task_t *task, uint32_t pages)
+{
+    mem_allocator_t allocator = task->core->allocator;
+    uint32_t old_pages = task->heap_size / MEM_PAGE_SIZE;
+    uint32_t capacity = task->heap_page_capacity;
+    uint8_t **table = task->heap_pages;
+
+    if (pages > capacity) {
+        capacity = capacity != 0u ? capacity : 8u;
+        while (capacity < pages)
+            capacity *= 2u;
+        table = mem_alloc(allocator, (size_t) capacity * sizeof(*table));
+        if (table == NULL)
+            return false;
+        if (old_pages != 0u)
+            memcpy(table, task->heap_pages, (size_t) old_pages * sizeof(*table));
+    }
+    for (uint32_t page = old_pages; page < pages; page++) {
+        table[page] = mem_alloc(allocator, MEM_PAGE_SIZE);
+        if (table[page] == NULL) {
+            while (page > old_pages)
+                mem_free(allocator, table[--page], MEM_PAGE_SIZE);
+            if (table != task->heap_pages)
+                mem_free(allocator, table, (size_t) capacity * sizeof(*table));
+            return false;
+        }
+    }
+    if (table != task->heap_pages) {
+        mem_free(allocator, task->heap_pages, (size_t) task->heap_page_capacity * sizeof(*table));
+        task->heap_pages = table;
+        task->heap_page_capacity = capacity;
+    }
+    return true;
+}
+
 static bool _heap_grow(vm_task_t *task, uint32_t need)
 {
     uint32_t offset = task->heap_size == 0u ? 0u : task->heap_size - _HEAP_HEADER;
-    uint64_t size = (uint64_t) task->heap_size * 2u;
     uint64_t required = (uint64_t) offset + need + _HEAP_HEADER;
     _heap_block_t *block, *end;
-    uint8_t *heap;
+    uint32_t pages;
 
     if (required > _MAX_HEAP_SIZE)
         return false;
-    if (size < required)
-        size = required;
-    if (size < _HEAP_GROWTH)
-        size = _HEAP_GROWTH;
-    if (size > _MAX_HEAP_SIZE)
-        size = _MAX_HEAP_SIZE;
-    heap = core_realloc(task->heap, (size_t) size);
-    if (heap == NULL)
+    pages = (uint32_t) ((required + MEM_PAGE_SIZE - 1u) / MEM_PAGE_SIZE);
+    if (!_heap_add_pages(task, pages))
         return false;
-    task->heap = heap;
-    task->heap_size = (uint32_t) size;
+    task->heap_size = pages * MEM_PAGE_SIZE;
     block = _heap_block(task, offset);
     if (offset == 0u)
         block->previous = 0u;
@@ -568,11 +705,11 @@ static bool _heap_grow(vm_task_t *task, uint32_t need)
 
 static uint32_t _heap_find(const vm_task_t *task, uint32_t need)
 {
-    uint32_t offset = task->heap_free, steps = task->heap_size / _HEAP_MIN, *links;
-    while (steps-- != 0u && (links = _heap_links(task, offset)) != NULL) {
-        if (_heap_is_free(task, offset) && _heap_extent(task, offset) >= need)
+    uint32_t offset = task->heap_free, steps = task->heap_size / _HEAP_MIN, size;
+    while (steps-- != 0u && (size = _heap_block_size_flags(task, offset)) != 0u) {
+        if (!(size & _HEAP_USED) && size >= need)
             return offset;
-        offset = links[0];
+        offset = *(const uint32_t *) _heap_pointer(task, offset + _HEAP_HEADER);
     }
     return _HEAP_NONE;
 }
@@ -581,6 +718,18 @@ static uint32_t _heap_need(uint32_t size)
 {
     uint32_t need = (size + 2u * _HEAP_HEADER - 1u) & ~(_HEAP_HEADER - 1u);
     return need < _HEAP_MIN ? _HEAP_MIN : need;
+}
+
+static void _heap_zero(const vm_task_t *task, uint32_t offset, uint32_t bytes)
+{
+    while (bytes != 0u) {
+        uint32_t count = MEM_PAGE_SIZE - offset % MEM_PAGE_SIZE;
+        if (count > bytes)
+            count = bytes;
+        memset(_heap_pointer(task, offset), 0, count);
+        offset += count;
+        bytes -= count;
+    }
 }
 
 static uint32_t _heap_alloc(vm_task_t *task, uint32_t size)
@@ -597,7 +746,15 @@ static uint32_t _heap_alloc(vm_task_t *task, uint32_t size)
     _heap_unlink(task, offset);
     _heap_block(task, offset)->size |= _HEAP_USED;
     _heap_split(task, offset, need);
-    memset(task->heap + offset + _HEAP_HEADER, 0, _heap_extent(task, offset) - _HEAP_HEADER);
+    uint32_t extent = _heap_extent(task, offset);
+    if (extent < need)
+        return 0u;
+    uint32_t bytes = extent - _HEAP_HEADER;
+    uint32_t start = offset + _HEAP_HEADER;
+    if (bytes <= MEM_PAGE_SIZE - start % MEM_PAGE_SIZE)
+        memset(_heap_pointer(task, start), 0, bytes);
+    else
+        _heap_zero(task, start, bytes);
     return VM_HEAP_BASE + offset + _HEAP_HEADER;
 }
 
@@ -607,7 +764,7 @@ static uint32_t _heap_used(const vm_task_t *task, uint32_t address)
     if (address < VM_HEAP_BASE + _HEAP_HEADER)
         return _HEAP_NONE;
     offset = address - VM_HEAP_BASE - _HEAP_HEADER;
-    if (_heap_extent(task, offset) == 0u || !(_heap_block(task, offset)->size & _HEAP_USED))
+    if (!(_heap_block_size_flags(task, offset) & _HEAP_USED))
         return _HEAP_NONE;
     return offset;
 }
@@ -625,20 +782,19 @@ static bool _heap_free(vm_task_t *task, uint32_t address)
     return true;
 }
 
-static bool _heap_resize(vm_task_t *task, uint32_t *address, uint32_t size)
+static bool _heap_resize(vm_task_t *task, uint32_t reg, uint32_t size)
 {
-    uint32_t offset = _heap_used(task, *address), extent, need, moved;
+    uint32_t offset = _heap_used(task, task->locals[reg]), extent, need, moved, neighbour;
     if (offset == _HEAP_NONE)
         return false;
     if (size > _MAX_HEAP_SIZE - 2u * _HEAP_MIN) {
-        *address = 0u;
+        task->locals[reg] = 0u;
         return true;
     }
     need = _heap_need(size);
     extent = _heap_extent(task, offset);
-    if (need > extent && _heap_is_free(task, offset + extent)
-        && extent + _heap_extent(task, offset + extent) >= need) {
-        extent += _heap_extent(task, offset + extent);
+    if (need > extent && (neighbour = _heap_free_extent(task, offset + extent)) >= need - extent) {
+        extent += neighbour;
         _heap_unlink(task, offset + (_heap_block(task, offset)->size & ~_HEAP_USED));
         _heap_block(task, offset)->size = extent | _HEAP_USED;
         _heap_block(task, offset + extent)->previous = extent;
@@ -649,22 +805,33 @@ static bool _heap_resize(vm_task_t *task, uint32_t *address, uint32_t size)
     }
     moved = _heap_alloc(task, size);
     if (moved == 0u) {
-        *address = 0u;
+        task->locals[reg] = 0u;
         return true;
     }
-    memcpy(
-        task->heap + (moved - VM_HEAP_BASE),
-        task->heap + offset + _HEAP_HEADER,
-        extent - _HEAP_HEADER);
+    if (!_copy_guest(task, moved, VM_HEAP_BASE + offset + _HEAP_HEADER, extent - _HEAP_HEADER))
+        return false;
     _heap_block(task, offset)->size &= ~_HEAP_USED;
     _heap_release(task, offset);
-    *address = moved;
+    task->locals[reg] = moved;
     return true;
 }
 
-static uint8_t *_buffer(const vm_task_t *task, uint32_t reg, bool write)
+static void _buffer_transfer(
+    const vm_task_t *task, const _guest_buffer_t *buffer, void *bytes, uint32_t size, bool read)
 {
-    return _memory(task, task->locals[reg], task->locals[reg + 1u], write);
+    _guest_buffer_t host = {.direct = bytes};
+    _buffer_move(task, read ? &host : buffer, read ? buffer : &host, size, false);
+}
+
+static uint8_t *_buffer_data(
+    const vm_task_t *task, const _guest_buffer_t *buffer, mem_arena_t *scratch)
+{
+    if (buffer->direct != NULL)
+        return buffer->direct;
+    uint8_t *bytes = mem_arena_alloc(scratch, buffer->size);
+    if (bytes != NULL)
+        _buffer_transfer(task, buffer, bytes, buffer->size, true);
+    return bytes;
 }
 
 static bool _rsrc_op(vm_task_t *task, core_rsrc_op_t kind, bool sync)
@@ -675,35 +842,32 @@ static bool _rsrc_op(vm_task_t *task, core_rsrc_op_t kind, bool sync)
     core_rsrc_request_t request = {.op = kind};
     core_rsrc_sub_t sub = CORE_RSRC_INVALID;
     core_status_t status = CORE_OK;
-    const uint8_t *bytes;
+    mem_arena_t *scratch = core_rsrc_task_scratch(task);
+    mem_arena_temp_t temp = mem_arena_temp_begin(scratch);
+    _guest_buffer_t input, output;
     char *path = NULL;
     uint32_t count = _instruction_words[*instruction] - 1u;
-    uint8_t *output = NULL;
     uint32_t output_arg = kind == CORE_RSRC_DESCRIBE ? 1u : kind == CORE_RSRC_LIST ? 2u : 3u;
     bool has_output = sync
                       && (kind == CORE_RSRC_DESCRIBE || kind == CORE_RSRC_LIST
                           || kind == CORE_RSRC_CONTROL);
-    uint32_t size;
     if (has_output) {
-        output = _buffer(task, args[output_arg], true);
-        if (output == NULL)
+        if (!_reg_buffer(task, args[output_arg], true, &output))
             status = CORE_ERROR_INVALID_ARGUMENT;
         else
-            request.max_bytes = task->locals[args[output_arg] + 1u];
+            request.max_bytes = output.size;
     }
     switch (kind) {
     case CORE_RSRC_REQUEST:
     case CORE_RSRC_OPEN:
     case CORE_RSRC_DESCRIBE:
-        bytes = _buffer(task, args[0], false);
-        size = task->locals[args[0] + 1u];
-        if (bytes == NULL)
+        if (!_reg_buffer(task, args[0], false, &input))
             status = CORE_ERROR_INVALID_ARGUMENT;
-        else if ((path = core_malloc((size_t) size + 1u)) == NULL)
+        else if ((path = mem_arena_alloc(scratch, (size_t) input.size + 1u)) == NULL)
             status = CORE_ERROR_NO_MEMORY;
         else {
-            memcpy(path, bytes, size);
-            path[size] = '\0';
+            _buffer_transfer(task, &input, path, input.size, true);
+            path[input.size] = '\0';
             request.path = path;
             if (kind != CORE_RSRC_DESCRIBE)
                 request.rights = task->locals[args[1]];
@@ -720,10 +884,14 @@ static bool _rsrc_op(vm_task_t *task, core_rsrc_op_t kind, bool sync)
     case CORE_RSRC_CONTROL:
         request.handle = task->locals[args[0]];
         request.command = task->locals[args[1]];
-        request.bytes = _buffer(task, args[2], false);
-        request.byte_count = task->locals[args[2] + 1u];
-        if (request.bytes == NULL)
+        if (!_reg_buffer(task, args[2], false, &input))
             status = CORE_ERROR_INVALID_ARGUMENT;
+        else if (status == CORE_OK) {
+            request.byte_count = input.size;
+            request.bytes = _buffer_data(task, &input, scratch);
+            if (request.bytes == NULL)
+                status = CORE_ERROR_NO_MEMORY;
+        }
         break;
     case CORE_RSRC_CLOSE:
         request.handle = task->locals[args[0]];
@@ -732,21 +900,19 @@ static bool _rsrc_op(vm_task_t *task, core_rsrc_op_t kind, bool sync)
     if (sync) {
         core_rsrc_result_t result = {.handle = CORE_RSRC_INVALID};
         if (status == CORE_OK)
-            status = core_rsrc_call(task, &request, &result);
+            status = core_rsrc_call(task, &request, &result, scratch);
         if (status == CORE_OK && has_output) {
-            if (result.byte_count != 0)
-                memcpy(output, result.bytes, result.byte_count);
+            _buffer_transfer(task, &output, result.bytes, result.byte_count, false);
             task->locals[args[output_arg] + 1u] = result.byte_count;
         }
         if (kind == CORE_RSRC_OPEN)
             task->locals[args[count - 2u]] = result.handle;
-        core_free(result.bytes);
     } else {
         if (status == CORE_OK)
             status = core_rsrc_submit(task, &request, &sub);
         task->locals[args[count - 2u]] = status == CORE_OK ? sub : CORE_RSRC_INVALID;
     }
-    core_free(path);
+    mem_arena_temp_end(temp);
     task->locals[args[count - 1u]] = (uint32_t) status;
     return true;
 }
@@ -754,13 +920,16 @@ static bool _rsrc_op(vm_task_t *task, core_rsrc_op_t kind, bool sync)
 static bool _spawn_instruction(vm_task_t *task, const uint32_t *args)
 {
     core_rsrc_handle_t task_handle = CORE_RSRC_INVALID;
-    core_status_t status;
-    const void *request;
-    request = _buffer(task, args[0], false);
-    if (request == NULL)
-        status = CORE_ERROR_INVALID_ARGUMENT;
-    else
-        status = core_task_spawn_request(task, request, task->locals[args[0] + 1u], &task_handle);
+    core_status_t status = CORE_ERROR_INVALID_ARGUMENT;
+    mem_arena_t *scratch = core_rsrc_task_scratch(task);
+    mem_arena_temp_t temp = mem_arena_temp_begin(scratch);
+    _guest_buffer_t input;
+    if (_reg_buffer(task, args[0], false, &input)) {
+        const void *request = _buffer_data(task, &input, scratch);
+        status = request == NULL ? CORE_ERROR_NO_MEMORY
+                                 : core_task_spawn_request(task, request, input.size, &task_handle);
+    }
+    mem_arena_temp_end(temp);
     task->locals[args[1]] = status == CORE_OK ? task_handle : 0;
     task->locals[args[2]] = (uint32_t) status;
     return true;
@@ -768,24 +937,38 @@ static bool _spawn_instruction(vm_task_t *task, const uint32_t *args)
 
 static bool _rsrc_op_wait(vm_task_t *task, const uint32_t *args)
 {
-    const core_rsrc_sub_t *subs = NULL;
-    core_status_t *statuses = NULL;
+    uint32_t count = task->locals[args[1]];
+    uint32_t wait_all = task->locals[args[2]];
+    uint32_t subs_address = task->locals[args[0]], statuses_address = task->locals[args[3]];
+    _guest_buffer_t input, output;
     core_status_t st = CORE_ERROR_INVALID_ARGUMENT;
-    uint32_t count, wait_all;
-    count = task->locals[args[1]];
-    wait_all = task->locals[args[2]];
-    if (count != 0 && count <= UINT32_MAX / sizeof(*statuses)) {
-        subs = (const core_rsrc_sub_t *)
-            _memory(task, task->locals[args[0]], count * (uint32_t) sizeof(*subs), false);
-        statuses = (core_status_t *)
-            _memory(task, task->locals[args[3]], count * (uint32_t) sizeof(*statuses), true);
-    }
-    if (subs != NULL && statuses != NULL && (uintptr_t) subs % sizeof(*subs) == 0
-        && (uintptr_t) statuses % sizeof(*statuses) == 0
-        && ((uintptr_t) subs + (size_t) count * sizeof(*subs) <= (uintptr_t) statuses
-            || (uintptr_t) statuses + (size_t) count * sizeof(*statuses) <= (uintptr_t) subs))
+    uint32_t subs_size, statuses_size;
+
+    if (count == 0 || count > UINT32_MAX / sizeof(core_rsrc_sub_t)
+        || count > UINT32_MAX / sizeof(core_status_t))
+        goto done;
+    subs_size = count * (uint32_t) sizeof(core_rsrc_sub_t);
+    statuses_size = count * (uint32_t) sizeof(core_status_t);
+    if (subs_address % sizeof(core_rsrc_sub_t) != 0 || statuses_address % sizeof(core_status_t) != 0
+        || ((uint64_t) subs_address + subs_size > statuses_address
+            && (uint64_t) statuses_address + statuses_size > subs_address)
+        || !_guest_buffer(task, subs_address, subs_size, false, &input)
+        || !_guest_buffer(task, statuses_address, statuses_size, true, &output))
+        goto done;
+    mem_arena_t *scratch = core_rsrc_task_scratch(task);
+    mem_arena_temp_t temp = mem_arena_temp_begin(scratch);
+    const core_rsrc_sub_t *subs = (const core_rsrc_sub_t *) _buffer_data(task, &input, scratch);
+    core_status_t *statuses = (core_status_t *) _buffer_data(task, &output, scratch);
+    if (subs == NULL || statuses == NULL)
+        st = CORE_ERROR_NO_MEMORY;
+    else {
         st = core_rsrc_wait(
             task, subs, count, CORE_WAIT_BLOCK | (wait_all ? CORE_WAIT_ALL : 0u), statuses);
+        if (output.direct == NULL)
+            _buffer_transfer(task, &output, statuses, statuses_size, false);
+    }
+    mem_arena_temp_end(temp);
+done:
     task->locals[args[4]] = (uint32_t) st;
     return true;
 }
@@ -806,22 +989,22 @@ static bool _rsrc_op_result(vm_task_t *task, const uint32_t *args)
 {
     core_rsrc_result_t result;
     core_status_t st = CORE_ERROR_INVALID_ARGUMENT;
-    uint8_t *output;
-    output = _buffer(task, args[1], true);
-    if (output != NULL) {
-        st = core_rsrc_take(task, task->locals[args[0]], task->locals[args[1] + 1u], &result);
+    _guest_buffer_t output;
+    mem_arena_t *scratch = core_rsrc_task_scratch(task);
+    mem_arena_temp_t temp = mem_arena_temp_begin(scratch);
+    if (_reg_buffer(task, args[1], true, &output)) {
+        st = core_rsrc_take(task, task->locals[args[0]], output.size, &result, scratch);
         if (st == CORE_OK) {
             if (result.handle != CORE_RSRC_INVALID) {
-                memcpy(output, &result.handle, sizeof(result.handle));
+                _buffer_transfer(task, &output, &result.handle, sizeof(result.handle), false);
                 task->locals[args[1] + 1u] = sizeof(result.handle);
             } else {
-                if (result.byte_count != 0)
-                    memcpy(output, result.bytes, result.byte_count);
+                _buffer_transfer(task, &output, result.bytes, result.byte_count, false);
                 task->locals[args[1] + 1u] = result.byte_count;
             }
-            core_free(result.bytes);
         }
     }
+    mem_arena_temp_end(temp);
     task->locals[args[2]] = (uint32_t) st;
     return true;
 }
@@ -844,20 +1027,12 @@ VM_NO_SLP void vm_run(vm_task_t *task)
 
     header = (vm_header_t *) t.program;
 
-    t.globals_size = header->global_regs;
-    if (t.globals_size != 0u) {
-        t.globals = core_malloc((size_t) t.globals_size * sizeof(uint32_t));
-        if (t.globals == NULL)
-            goto _vm_done;
-        memset(t.globals, 0, (size_t) t.globals_size * sizeof(uint32_t));
-    }
-
     t.frame_pointer = 0;
     t.current_function = VM_NO_FRAME;
     t.stack_top = 0;
     if (!_call_function(&t, header->entry_point, 0, 0))
         goto _vm_done;
-    t.frame_count = 0;
+    t.frame_top = t.frames;
 
     _NEXT_INSTRUCTION();
 
@@ -1140,22 +1315,24 @@ _op_VM_OPCODE_EXIT:
     _INSTRUCTION_CASE(VM_OPCODE_ALLOCR, 3, {
         op1 = _IP_WORD(1);
         op2 = _IP_WORD(2);
-        t.locals[op2] = _heap_alloc(&t, t.locals[op1]);
+        op3 = _heap_alloc(&t, t.locals[op1]);
+        t.locals[op2] = op3;
     });
     _INSTRUCTION_CASE(VM_OPCODE_ALLOCI, 3, {
         op1 = _IP_WORD(1);
         op2 = _IP_WORD(2);
-        t.locals[op2] = _heap_alloc(&t, op1);
+        op3 = _heap_alloc(&t, op1);
+        t.locals[op2] = op3;
     });
     _INSTRUCTION_CASE(VM_OPCODE_REALLOCR, 3, {
         op1 = _IP_WORD(1);
         op2 = _IP_WORD(2);
-        if (!_heap_resize(&t, &t.locals[op1], t.locals[op2]))
+        if (!_heap_resize(&t, op1, t.locals[op2]))
             goto _vm_done;
     });
     _INSTRUCTION_CASE(VM_OPCODE_REALLOCI, 3, {
         op1 = _IP_WORD(1);
-        if (!_heap_resize(&t, &t.locals[op1], _IP_WORD(2)))
+        if (!_heap_resize(&t, op1, _IP_WORD(2)))
             goto _vm_done;
     });
     _INSTRUCTION_CASE(VM_OPCODE_FREE, 2, {
@@ -1170,17 +1347,11 @@ _op_VM_OPCODE_EXIT:
     _MEMORY_ACCESS(VM_OPCODE_OWATL, 8, false);
     _MEMORY_ACCESS(VM_OPCODE_OWATB, 1, false);
     _INSTRUCTION_CASE(VM_OPCODE_COPY, 4, {
-        const uint8_t *source;
-        uint8_t *destination;
         op1 = _IP_WORD(1);
         op2 = _IP_WORD(2);
         op3 = _IP_WORD(3);
-        op3 = t.locals[op3];
-        source = _memory(&t, t.locals[op2], op3, false);
-        destination = _memory(&t, t.locals[op1], op3, true);
-        if (source == NULL || destination == NULL)
+        if (!_copy_guest(&t, t.locals[op1], t.locals[op2], t.locals[op3]))
             goto _vm_done;
-        memmove(destination, source, op3);
     });
 
 _vm_done:

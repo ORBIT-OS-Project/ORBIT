@@ -91,6 +91,7 @@ static void _toggle(_ogd_node_t *node)
 }
 
 bool ogd_document_pointer(
+    mem_arena_t *scratch,
     ogd_document_t *doc,
     gfx_rect_t viewport,
     gfx_rect_t bounds,
@@ -107,8 +108,10 @@ bool ogd_document_pointer(
         doc->hover = doc->pressed = OGD_NO_NODE;
         return changed;
     }
-    _ogd_box_t *boxes = ogd_document_layout(doc, viewport, bounds);
+    mem_arena_temp_t temp = mem_arena_temp_begin(scratch);
+    _ogd_box_t *boxes = ogd_document_layout(scratch, doc, viewport, bounds);
     if (boxes == NULL) {
+        mem_arena_temp_end(temp);
         if (phase == OGD_POINTER_RELEASE) {
             bool changed = doc->pressed != OGD_NO_NODE;
             doc->pressed = OGD_NO_NODE;
@@ -165,7 +168,7 @@ bool ogd_document_pointer(
     }
     doc->pointer_x = x;
     doc->pointer_y = y;
-    core_free(boxes);
+    mem_arena_temp_end(temp);
     return changed;
 }
 
@@ -215,6 +218,7 @@ static unsigned _encode_key(uint32_t key, uint32_t modifiers, uint8_t *bytes)
 }
 
 static bool _edit(
+    mem_freelist_t *heap,
     ogd_document_t *doc,
     _ogd_node_t *node,
     uint32_t first,
@@ -228,7 +232,8 @@ static bool _edit(
         || (node->header.flags & OGD_NODE_FLAG_READ_ONLY) != 0)
         return false;
     uint32_t data_size = (uint32_t) sizeof(ogd_text_input_data_t) + ogd_padded_size(next);
-    uint8_t *payload = core_malloc(data_size + ogd_padded_size(node->header.label_size));
+    uint8_t *payload
+        = mem_freelist_alloc(heap, data_size + ogd_padded_size(node->header.label_size));
     if (payload == NULL)
         return false;
     uint8_t *data = payload + sizeof(ogd_text_input_data_t);
@@ -239,7 +244,7 @@ static bool _edit(
     memcpy(data + first + count, text + end, size - end);
     memset(data + next, 0, ogd_padded_size(next) - next);
     memcpy(payload + data_size, node->payload + node->data_size, node->header.label_size);
-    core_free(node->payload);
+    mem_freelist_free(heap, node->payload);
     node->payload = payload;
     node->data_size = data_size;
     _select(doc, first + count, false);
@@ -247,6 +252,7 @@ static bool _edit(
 }
 
 static bool _text_key(
+    mem_freelist_t *heap,
     ogd_document_t *doc,
     _ogd_node_t *node,
     gfx_rect_t inner,
@@ -298,7 +304,7 @@ static bool _text_key(
         if (count == 0)
             return false;
     }
-    if (!_edit(doc, node, first, end, bytes, count))
+    if (!_edit(heap, doc, node, first, end, bytes, count))
         return false;
     *output = (ogd_event_t){OGD_EVENT_CHANGE, node->header.id};
     return true;
@@ -332,6 +338,8 @@ static bool _page(ogd_document_t *doc, const _ogd_box_t *boxes, uint32_t index, 
 }
 
 bool ogd_document_key(
+    mem_freelist_t *heap,
+    mem_arena_t *scratch,
     ogd_document_t *doc,
     gfx_rect_t viewport,
     gfx_rect_t bounds,
@@ -366,9 +374,12 @@ bool ogd_document_key(
                                || key == INPUT_KEY_DOWN);
     gfx_rect_t inner = {0};
     if (tab || page || text_navigation) {
-        _ogd_box_t *boxes = ogd_document_layout(doc, viewport, bounds);
-        if (boxes == NULL)
+        mem_arena_temp_t temp = mem_arena_temp_begin(scratch);
+        _ogd_box_t *boxes = ogd_document_layout(scratch, doc, viewport, bounds);
+        if (boxes == NULL) {
+            mem_arena_temp_end(temp);
             return false;
+        }
         bool changed = false;
         if (tab)
             changed = _tab(doc, boxes, (modifiers & OGD_MOD_SHIFT) != 0);
@@ -378,7 +389,7 @@ bool ogd_document_key(
                       || _page(doc, boxes, 0, key == INPUT_KEY_PAGE_DOWN);
         else
             inner = boxes[index].inner;
-        core_free(boxes);
+        mem_arena_temp_end(temp);
         if (!text_navigation)
             return changed;
     }
@@ -392,7 +403,7 @@ bool ogd_document_key(
             *output = (ogd_event_t){OGD_EVENT_ACTIVATE, node->header.id};
             return false;
         }
-        return _text_key(doc, node, inner, key, modifiers, output);
+        return _text_key(heap, doc, node, inner, key, modifiers, output);
     }
     if (activate && (node->header.type == OGD_NODE_BUTTON || node->header.type == OGD_NODE_CHECKBOX)
         && doc->key_pressed == OGD_NO_NODE) {

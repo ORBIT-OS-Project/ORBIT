@@ -1,20 +1,41 @@
 #include "libtest.h"
 #include <VM/emitter.h>
 #include <assert.h>
+#include <stdlib.h>
 #include <string.h>
+
+static void *_host_proc(void *data, mem_mode_t mode, void *old, size_t old_size, size_t size)
+{
+    (void) data;
+    (void) old_size;
+    if (mode == MEM_FREE) {
+        free(old);
+        return NULL;
+    }
+    return realloc(old, size);
+}
+
+static mem_allocator_t _host(void)
+{
+    mem_allocator_t allocator;
+    allocator.proc = _host_proc;
+    allocator.data = NULL;
+    return allocator;
+}
 
 TEST("Empty program")
 {
     vm_emitter_t program = {0};
     uint32_t fixture[] = {
         VM_MAGIC,
-        0,          /* entry_point: none */
-        0,          /* name */
-        8,          /* author */
-        1,          /* version_major */
-        0,          /* version_minor */
-        0,          /* global_registers */
-        20,         /* constants_size */
+        0,  /* entry_point: none */
+        0,  /* name */
+        8,  /* author */
+        1,  /* version_major */
+        0,  /* version_minor */
+        0,  /* global_registers */
+        20, /* constants_size */
+        0,
         4,          /* "name" constant size */
         0x656d616e, /* "name" */
         6,          /* "author" constant size */
@@ -24,7 +45,7 @@ TEST("Empty program")
     uint32_t result[256] = {0};
     size_t program_size = 0;
 
-    assert(init_vm_emitter(&program, "name", "author", 1, 0));
+    assert(init_vm_emitter(&program, _host(), "name", "author", 1, 0));
     assert(emit_vm_bytecode(&program, result, sizeof(result), &program_size));
     assert(program_size == sizeof(fixture));
     assert(memcmp(result, fixture, sizeof(fixture)) == 0);
@@ -39,13 +60,14 @@ TEST("Single function with words")
     vm_emit_block_t *func;
     uint32_t fixture[] = {
         VM_MAGIC,
-        60,         /* entry_point: main */
-        0,          /* name */
-        8,          /* author */
-        1,          /* version_major */
-        0,          /* version_minor */
-        0,          /* global_registers */
-        28,         /* constants_size */
+        64, /* entry_point: main */
+        0,  /* name */
+        8,  /* author */
+        1,  /* version_major */
+        0,  /* version_minor */
+        0,  /* global_registers */
+        28, /* constants_size */
+        0,
         4,          /* "name" size */
         0x656d616e, /* "name" */
         6,          /* "author" size */
@@ -66,7 +88,7 @@ TEST("Single function with words")
     uint32_t result[256] = {0};
     size_t program_size = 0;
 
-    assert(init_vm_emitter(&program, "name", "author", 1, 0));
+    assert(init_vm_emitter(&program, _host(), "name", "author", 1, 0));
     func = new_vm_function(&program, "main", 0, 1, 0);
     assert(func != NULL);
     set_entry_point(&program, func);
@@ -86,13 +108,14 @@ TEST("Single function with dword")
     vm_emit_block_t *func;
     uint32_t fixture[] = {
         VM_MAGIC,
-        60,         /* entry_point: main */
-        0,          /* name */
-        8,          /* author */
-        1,          /* version_major */
-        0,          /* version_minor */
-        0,          /* global_registers */
-        28,         /* constants_size */
+        64, /* entry_point: main */
+        0,  /* name */
+        8,  /* author */
+        1,  /* version_major */
+        0,  /* version_minor */
+        0,  /* global_registers */
+        28, /* constants_size */
+        0,
         4,          /* "name" size */
         0x656d616e, /* "name" */
         6,          /* "author" size */
@@ -114,7 +137,7 @@ TEST("Single function with dword")
     uint32_t result[256] = {0};
     size_t program_size = 0;
 
-    assert(init_vm_emitter(&program, "name", "author", 1, 0));
+    assert(init_vm_emitter(&program, _host(), "name", "author", 1, 0));
     func = new_vm_function(&program, "main", 0, 2, 0);
     assert(func != NULL);
     set_entry_point(&program, func);
@@ -136,13 +159,14 @@ TEST("Call relocates to callee")
     vm_emit_block_t *slot;
     uint32_t fixture[] = {
         VM_MAGIC,
-        68,         /* entry_point: main */
-        0,          /* name */
-        8,          /* author */
-        1,          /* version_major */
-        0,          /* version_minor */
-        0,          /* global_registers */
-        36,         /* constants_size */
+        72, /* entry_point: main */
+        0,  /* name */
+        8,  /* author */
+        1,  /* version_major */
+        0,  /* version_minor */
+        0,  /* global_registers */
+        36, /* constants_size */
+        0,
         4,          /* "name" size */
         0x656d616e, /* "name" */
         6,          /* "author" size */
@@ -161,7 +185,7 @@ TEST("Call relocates to callee")
         10,
         0,
         VM_OPCODE_CALL, /* CALL instruction */
-        116,            /* callee offset */
+        120,            /* callee offset */
         0,
         VM_OPCODE_EXIT, /* EXIT instruction */
         26,             /* calc name */
@@ -177,7 +201,7 @@ TEST("Call relocates to callee")
     uint32_t result[256] = {0};
     size_t program_size = 0;
 
-    assert(init_vm_emitter(&program, "name", "author", 1, 0));
+    assert(init_vm_emitter(&program, _host(), "name", "author", 1, 0));
     main_func = new_vm_function(&program, "main", 0, 1, 0);
     callee = new_vm_function(&program, "calc", 0, 1, 1);
     assert(main_func != NULL && callee != NULL);
@@ -208,13 +232,14 @@ TEST("Jump relocates to instruction")
     vm_emit_block_t *target;
     uint32_t fixture[] = {
         VM_MAGIC,
-        60,              /* entry_point: main */
-        0,               /* name */
-        8,               /* author */
-        1,               /* version_major */
-        0,               /* version_minor */
-        0,               /* global_registers */
-        28,              /* constants_size */
+        64, /* entry_point: main */
+        0,  /* name */
+        8,  /* author */
+        1,  /* version_major */
+        0,  /* version_minor */
+        0,  /* global_registers */
+        28, /* constants_size */
+        0,
         4,               /* "name" size */
         0x656d616e,      /* "name" */
         6,               /* "author" size */
@@ -228,7 +253,7 @@ TEST("Jump relocates to instruction")
         24,              /* code_size */
         0,               /* return_size */
         VM_OPCODE_JUMP,  /* JUMP instruction */
-        100,             /* target: EXIT offset */
+        104,             /* target: EXIT offset */
         VM_OPCODE_MOVIR, /* MOVIR instruction */
         1,               /* Immediate value 1 */
         0,               /* Register 0 */
@@ -237,7 +262,7 @@ TEST("Jump relocates to instruction")
     uint32_t result[256] = {0};
     size_t program_size = 0;
 
-    assert(init_vm_emitter(&program, "name", "author", 1, 0));
+    assert(init_vm_emitter(&program, _host(), "name", "author", 1, 0));
     func = new_vm_function(&program, "main", 0, 1, 0);
     assert(func != NULL);
     set_entry_point(&program, func);
@@ -263,13 +288,14 @@ TEST("Constant address relocates to memory")
     vm_emit_block_t *constant;
     uint32_t fixture[] = {
         VM_MAGIC,
-        68,         /* entry_point: main */
-        0,          /* name */
-        8,          /* author */
-        1,          /* version_major */
-        0,          /* version_minor */
-        0,          /* global_registers */
-        36,         /* constants_size */
+        72, /* entry_point: main */
+        0,  /* name */
+        8,  /* author */
+        1,  /* version_major */
+        0,  /* version_minor */
+        0,  /* global_registers */
+        36, /* constants_size */
+        0,
         4,          /* "name" size */
         0x656d616e, /* "name" */
         6,          /* "author" size */
@@ -292,7 +318,7 @@ TEST("Constant address relocates to memory")
     uint32_t result[256] = {0};
     size_t program_size = 0;
 
-    assert(init_vm_emitter(&program, "name", "author", 1, 0));
+    assert(init_vm_emitter(&program, _host(), "name", "author", 1, 0));
     constant = new_vm_constant(&program, "data", 4);
     assert(constant != NULL);
     func = new_vm_function(&program, "main", 0, 4, 0);

@@ -134,9 +134,11 @@ typedef enum {
 typedef struct
 {
     vm_task_t client;
+    mem_arena_t frame;
     core_rsrc_handle_t display, mouse, keyboard;
     uint64_t surface_revision;
     uint8_t *transfer;
+    size_t transfer_size;
     gfx_framebuffer_t screen;
     _gui_damage_t damage;
     _gui_window_t *windows;
@@ -176,8 +178,9 @@ static inline uint32_t ogd_padded_size(uint32_t size)
     return (size + 3u) & ~3u;
 }
 
-void ogd_document_destroy(ogd_document_t *document);
 core_status_t ogd_document_control(
+    mem_freelist_t *heap,
+    core_rsrc_job_t *job,
     ogd_document_t **document,
     _ogd_events_t *events,
     uint32_t op,
@@ -190,10 +193,12 @@ uint32_t ogd_parent(const ogd_document_t *doc, uint32_t index);
 bool ogd_focusable(const ogd_document_t *doc, uint32_t index);
 bool ogd_set_focus(ogd_document_t *doc, uint32_t index);
 void ogd_reset_pointer(ogd_document_t *doc);
-_ogd_box_t *ogd_document_layout(const ogd_document_t *doc, gfx_rect_t viewport, gfx_rect_t bounds);
+_ogd_box_t *ogd_document_layout(
+    mem_arena_t *arena, const ogd_document_t *doc, gfx_rect_t viewport, gfx_rect_t bounds);
 uint32_t ogd_text_pointer(const ogd_document_t *doc, uint32_t index, gfx_rect_t area, int x, int y);
 uint32_t ogd_text_navigation(const ogd_document_t *doc, gfx_rect_t inner, uint32_t key);
 bool ogd_document_pointer(
+    mem_arena_t *scratch,
     ogd_document_t *doc,
     gfx_rect_t viewport,
     gfx_rect_t bounds,
@@ -203,6 +208,8 @@ bool ogd_document_pointer(
     uint32_t modifiers,
     ogd_event_t *event);
 bool ogd_document_key(
+    mem_freelist_t *heap,
+    mem_arena_t *scratch,
     ogd_document_t *doc,
     gfx_rect_t viewport,
     gfx_rect_t bounds,
@@ -220,7 +227,7 @@ bool gui_surface_spawn(vm_task_t *creator, core_rsrc_handle_t package, uint32_t 
 bool gui_surface_create_native(
     vm_task_t *creator, const char *title, const char *text, uint32_t *number);
 bool gui_surface_snapshot(
-    core_t *core, uint64_t *revision, _gui_surface_view_t **views, size_t *count);
+    core_t *core, mem_arena_t *arena, uint64_t *revision, _gui_surface_view_t **views, size_t *count);
 bool gui_surface_draw(
     core_t *core, uint32_t number, gfx_framebuffer_t *fb, gfx_rect_t viewport, _ogd_scroll_t *scroll);
 _ogd_scroll_t gui_surface_scroll(

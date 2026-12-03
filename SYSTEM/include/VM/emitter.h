@@ -6,8 +6,8 @@
 #ifndef VM_EMITTER_H
 #define VM_EMITTER_H
 
-#include <CORE/memory.h>
 #include <VM/vm.h>
+#include <libmemory.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -23,6 +23,7 @@ typedef struct
     uint32_t version_major;
     uint32_t version_minor;
     uint32_t global_registers;
+    uint32_t stack_size;
 } vm_emit_header_t;
 
 typedef struct
@@ -70,7 +71,7 @@ struct _vm_emit_block
 
 typedef struct
 {
-    arena_t arena;
+    mem_arena_t arena;
     vm_emit_block_t *header;
     vm_emit_block_t *tail;
 
@@ -80,6 +81,7 @@ typedef struct
 
 bool init_vm_emitter(
     vm_emitter_t *program,
+    mem_allocator_t allocator,
     const char *name,
     const char *author,
     uint32_t version_major,
@@ -98,6 +100,7 @@ vm_emit_block_t *push_vm_address(
     vm_emitter_t *app, vm_emit_block_t *function, vm_emit_block_t *address);
 
 void set_entry_point(vm_emitter_t *app, vm_emit_block_t *function);
+void set_stack_size(vm_emitter_t *app, uint32_t size);
 
 bool emit_vm_bytecode(vm_emitter_t *app, void *buf, size_t buf_len, size_t *out_written);
 

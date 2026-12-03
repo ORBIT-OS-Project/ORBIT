@@ -22,7 +22,7 @@ typedef struct _branch_fixup
 
 typedef struct
 {
-    arena_t arena;
+    mem_arena_t arena;
     function_t *function;
     hash_map_t labels;
     branch_fixup_t *fixups;
@@ -87,7 +87,7 @@ static void _binary(codegen_t *gen, uint32_t op, int lhs, int rhs, int dst)
 
 static label_t *_label(codegen_t *gen)
 {
-    label_t *label = arena_alloc(&gen->arena, sizeof(*label));
+    label_t *label = mem_arena_alloc(&gen->arena, sizeof(*label));
     if (!label)
         error("out of memory emitting ORBIT bytecode");
     label->target = UINT32_MAX;
@@ -111,7 +111,7 @@ static void _place(codegen_t *gen, label_t *label)
 
 static void _branch_target(codegen_t *gen, label_t *label)
 {
-    branch_fixup_t *fixup = arena_alloc(&gen->arena, sizeof(*fixup));
+    branch_fixup_t *fixup = mem_arena_alloc(&gen->arena, sizeof(*fixup));
     if (!fixup)
         error("out of memory emitting ORBIT bytecode");
     *fixup
@@ -552,11 +552,12 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
     }
 }
 
-static int _assemble(node_t *node, arena_t *arena)
+static int _assemble(node_t *node, mem_arena_t *arena)
 {
     enum { MAX_REGS = (VM_HEAP_BASE - VM_STACK_BASE) / WORD_BYTES };
     vm_emitter_t scratch = {0};
     oasm_fragment_t fragment;
+    mem_arena_init(&scratch.arena, oasm_host_allocator());
     oasm_status_t status = oasm_assemble_fragment(node->asm_str, MAX_REGS, &scratch, &fragment);
     if (status.status != OASM_OK)
         error_tok(
@@ -573,7 +574,7 @@ static int _assemble(node_t *node, arena_t *arena)
         free_vm_emitter(&scratch);
         return 0;
     }
-    node->asm_code = arena_alloc(arena, (size_t) node->asm_words * sizeof(uint32_t));
+    node->asm_code = mem_arena_alloc(arena, (size_t) node->asm_words * sizeof(uint32_t));
     if (!node->asm_code)
         error("out of memory emitting inline assembly");
 
@@ -607,7 +608,7 @@ static int _assemble(node_t *node, arena_t *arena)
     return regs;
 }
 
-static int _prepare_asm(node_t *node, arena_t *arena)
+static int _prepare_asm(node_t *node, mem_arena_t *arena)
 {
     if (!node)
         return 0;
@@ -759,6 +760,7 @@ static void _function(obj_t *fn, function_t *function)
 
     int return_words = result->kind == TYPE_VOID ? 0 : _words(result);
     codegen_t gen = {.function = function, .return_words = return_words};
+    mem_arena_init(&gen.arena, oasm_host_allocator());
     int asm_regs = _prepare_asm(fn->body, &gen.arena);
     int next_reg = MAX(MAX(args, return_words), asm_regs);
     for (obj_t *local = fn->locals; local; local = local->next) {
@@ -792,7 +794,7 @@ static void _function(obj_t *fn, function_t *function)
         function->code[fixup->operand] = fixup->label->target;
     }
     free(gen.labels.buckets);
-    arena_deinit(&gen.arena);
+    mem_arena_deinit(&gen.arena);
     function->args = args;
     function->regs = gen.regs;
     function->returns = return_words;

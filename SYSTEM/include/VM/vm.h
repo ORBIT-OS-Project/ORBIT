@@ -216,6 +216,7 @@ typedef struct
     uint32_t version_minor;  /* Minor version of the program */
     uint32_t global_regs;    /* Number of global registers */
     uint32_t constants_size; /* Size of the constants table (in bytes) */
+    uint32_t stack_size;
 } vm_header_t;
 
 typedef struct
@@ -254,6 +255,7 @@ typedef struct
 typedef struct _vm_task vm_task_t;
 
 #define VM_NO_FRAME UINT32_MAX
+#define VM_DEFAULT_STACK_SIZE 0x1000u
 
 #define VM_CONST_BASE 0x00001000u
 #define VM_STACK_BASE 0x10000000u
@@ -271,19 +273,20 @@ struct _vm_task
 {
     core_t *core;
     core_task_id_t id;
+    mem_arena_t arena;
     uint32_t *program;
     uint32_t *stack;
     uint32_t *locals;
     uint32_t *globals;
-    uint8_t *heap;
+    uint8_t **heap_pages;
+    uint32_t heap_page_capacity;
     uint8_t *marks;
     vm_frame_t *frames;
+    vm_frame_t *frame_top;
     uint32_t program_size;
     uint32_t stack_size;
     uint32_t stack_top;
     uint32_t frame_pointer;
-    uint32_t frame_count;
-    uint32_t frame_capacity;
     uint32_t heap_size;
     uint32_t heap_free;
     uint32_t current_function;

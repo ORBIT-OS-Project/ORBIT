@@ -136,19 +136,11 @@ static uint32_t _find(const ogd_document_t *document, uint32_t id)
     return OGD_NO_NODE;
 }
 
-static void _free_payloads(_ogd_node_t *nodes, uint32_t count)
+static void _free_payloads(mem_freelist_t *heap, _ogd_node_t *nodes, uint32_t count)
 {
     uint32_t index;
     for (index = 0; index < count; index++)
-        core_free(nodes[index].payload);
-}
-
-void ogd_document_destroy(ogd_document_t *document)
-{
-    if (document != NULL) {
-        _free_payloads(document->nodes, document->count);
-        core_free(document);
-    }
+        mem_freelist_free(heap, nodes[index].payload);
 }
 
 static core_status_t _read_tree(_ogd_reader_t *reader, const uint8_t *bytes, uint32_t size)
@@ -208,6 +200,7 @@ static core_status_t _read_node(_ogd_reader_t *reader, _ogd_record_t *record)
 }
 
 static core_status_t _copy_payload(
+    mem_freelist_t *heap,
     const uint8_t *data,
     uint32_t data_size,
     const uint8_t *label,
@@ -216,7 +209,7 @@ static core_status_t _copy_payload(
 {
     uint8_t *payload = NULL;
     if (data_size + label_size != 0) {
-        payload = core_malloc(data_size + label_size);
+        payload = mem_freelist_alloc(heap, data_size + label_size);
         if (payload == NULL)
             return CORE_ERROR_NO_MEMORY;
         if (data_size != 0)
@@ -229,6 +222,7 @@ static core_status_t _copy_payload(
 }
 
 static core_status_t _parse_subtree(
+    mem_freelist_t *heap,
     const uint8_t *bytes,
     uint32_t size,
     const ogd_document_t *doc,
@@ -249,7 +243,7 @@ static core_status_t _parse_subtree(
     count = reader.nodes_left;
     if (count > OGD_MAX_NODES - (old_count - (end - first)))
         return CORE_ERROR_OUT_OF_RANGE;
-    nodes = core_malloc(count * sizeof(*nodes));
+    nodes = mem_freelist_alloc(heap, count * sizeof(*nodes));
     if (nodes == NULL)
         return CORE_ERROR_NO_MEMORY;
     while (parsed < count) {
@@ -284,6 +278,7 @@ static core_status_t _parse_subtree(
             .data_size = record.data_size,
         };
         status = _copy_payload(
+            heap,
             record.data,
             record.data_size,
             record.data + record.data_size,
@@ -301,8 +296,8 @@ static core_status_t _parse_subtree(
     if (status == CORE_OK && (pending[level] != 0 || reader.size != 0))
         status = CORE_ERROR_INVALID_ARGUMENT;
     if (status != CORE_OK) {
-        _free_payloads(nodes, parsed);
-        core_free(nodes);
+        _free_payloads(heap, nodes, parsed);
+        mem_freelist_free(heap, nodes);
         return status;
     }
     *out_nodes = nodes;
@@ -380,6 +375,7 @@ static uint32_t _splice_index(uint32_t index, uint32_t first, uint32_t end, uint
 }
 
 static core_status_t _splice(
+    mem_freelist_t *heap,
     ogd_document_t **document,
     _ogd_events_t *events,
     uint32_t op,
@@ -419,16 +415,17 @@ static core_status_t _splice(
     }
     if (op != GUI_SURFACE_OP_DETACH) {
         core_status_t status
-            = _parse_subtree(bytes, size, doc, first, end, depth, &added, &added_count);
+            = _parse_subtree(heap, bytes, size, doc, first, end, depth, &added, &added_count);
         if (status != CORE_OK)
             return status;
     }
     count = old_count - (end - first) + added_count;
     if (count > old_count) {
-        ogd_document_t *grown = core_realloc(doc, sizeof(*doc) + count * sizeof(*added));
+        ogd_document_t *grown
+            = mem_freelist_resize(heap, doc, sizeof(*doc) + count * sizeof(*added));
         if (grown == NULL) {
-            _free_payloads(added, added_count);
-            core_free(added);
+            _free_payloads(heap, added, added_count);
+            mem_freelist_free(heap, added);
             return CORE_ERROR_NO_MEMORY;
         }
         doc = grown;
@@ -448,16 +445,16 @@ static core_status_t _splice(
         }
         events->count = kept;
     }
-    _free_payloads(doc->nodes + first, end - first);
+    _free_payloads(heap, doc->nodes + first, end - first);
     if (count == 0) {
-        core_free(doc);
+        mem_freelist_free(heap, doc);
         *document = NULL;
         return CORE_OK;
     }
     memmove(doc->nodes + first + added_count, doc->nodes + end, (old_count - end) * sizeof(*added));
     if (added != NULL) {
         memcpy(doc->nodes + first, added, added_count * sizeof(*added));
-        core_free(added);
+        mem_freelist_free(heap, added);
     }
     if (parent != OGD_NO_NODE)
         doc->nodes[parent].header.child_count = doc->nodes[parent].header.child_count
@@ -476,7 +473,11 @@ static core_status_t _splice(
 }
 
 static core_status_t _update(
-    ogd_document_t *document, uint32_t fields, const uint8_t *bytes, uint32_t size)
+    mem_freelist_t *heap,
+    ogd_document_t *document,
+    uint32_t fields,
+    const uint8_t *bytes,
+    uint32_t size)
 {
     _ogd_reader_t reader;
     _ogd_record_t record;
@@ -512,10 +513,10 @@ static core_status_t _update(
                                    : (header->label_size != 0 ? node->payload + node->data_size
                                                               : NULL);
         uint8_t *payload;
-        status = _copy_payload(data, data_size, label, label_size, &payload);
+        status = _copy_payload(heap, data, data_size, label, label_size, &payload);
         if (status != CORE_OK)
             return status;
-        core_free(node->payload);
+        mem_freelist_free(heap, node->payload);
         node->payload = payload;
         node->data_size = data_size;
         header->label_size = label_size;
@@ -545,7 +546,11 @@ static core_status_t _update(
 }
 
 static core_status_t _get_value(
-    const _ogd_node_t *node, uint32_t capacity, void **out_bytes, uint32_t *out_size)
+    core_rsrc_job_t *job,
+    const _ogd_node_t *node,
+    uint32_t capacity,
+    void **out_bytes,
+    uint32_t *out_size)
 {
     const uint8_t *data = node->payload;
     uint32_t size;
@@ -564,10 +569,12 @@ static core_status_t _get_value(
     }
     if (size > capacity)
         return CORE_ERROR_OUT_OF_RANGE;
-    return core_rsrc_copy_out(data, size, out_bytes, out_size);
+    return core_rsrc_copy_out(job, data, size, out_bytes, out_size);
 }
 
 core_status_t ogd_document_control(
+    mem_freelist_t *heap,
+    core_rsrc_job_t *job,
     ogd_document_t **document,
     _ogd_events_t *events,
     uint32_t op,
@@ -584,6 +591,7 @@ core_status_t ogd_document_control(
     switch (op) {
     case GUI_SURFACE_OP_ATTACH:
         return _splice(
+            heap,
             document,
             events,
             op,
@@ -592,14 +600,14 @@ core_status_t ogd_document_control(
             input + prefix,
             input_size - prefix);
     case GUI_SURFACE_OP_REPLACE:
-        return _splice(document, events, op, argument, 0, input + prefix, input_size - prefix);
+        return _splice(heap, document, events, op, argument, 0, input + prefix, input_size - prefix);
     case GUI_SURFACE_OP_UPDATE:
-        return _update(*document, argument, input + prefix, input_size - prefix);
+        return _update(heap, *document, argument, input + prefix, input_size - prefix);
     }
     if (input_size != prefix)
         return CORE_ERROR_INVALID_ARGUMENT;
     if (op == GUI_SURFACE_OP_DETACH)
-        return _splice(document, events, op, argument, 0, NULL, 0);
+        return _splice(heap, document, events, op, argument, 0, NULL, 0);
     index = _find(*document, argument);
     if (index == OGD_NO_NODE)
         return CORE_ERROR_NOT_FOUND;
@@ -610,7 +618,7 @@ core_status_t ogd_document_control(
         ogd_set_focus(*document, index);
         return CORE_OK;
     case GUI_SURFACE_OP_GET_VALUE:
-        return _get_value(&(*document)->nodes[index], max_bytes, out_bytes, out_size);
+        return _get_value(job, &(*document)->nodes[index], max_bytes, out_bytes, out_size);
     default:
         return CORE_ERROR_NOT_SUPPORTED;
     }

@@ -1,4 +1,5 @@
 #include "object.h"
+#include <oasm_fragment.h>
 
 static void _emit_function(vm_emitter_t *app, function_t *fn)
 {
@@ -317,7 +318,13 @@ void link_objects(object_t *objects, vm_emitter_t *app, const package_metadata_t
     if (data_size + data_align - 1 > (uint64_t) UINT32_MAX - VM_HEAP_BASE + 1)
         error("linked ORBIT data exceeds the VM heap");
 
-    if (!init_vm_emitter(app, metadata->name, metadata->author, metadata->major, metadata->minor))
+    if (!init_vm_emitter(
+            app,
+            oasm_host_allocator(),
+            metadata->name,
+            metadata->author,
+            metadata->major,
+            metadata->minor))
         error("out of memory initializing ORBIT bytecode emitter");
     _layout_data(
         app, data.first, 2 * sizeof(uint32_t) + strlen(metadata->name) + strlen(metadata->author));
@@ -329,6 +336,7 @@ void link_objects(object_t *objects, vm_emitter_t *app, const package_metadata_t
     }
     for (function_t *fn = entry; fn; fn = fn->link_next)
         _emit_function(app, fn);
+    set_stack_size(app, metadata->stack_size);
     if (data_size)
         app->header->data.header.global_registers = DATA_BASE_REGISTER + 1;
     if (data_size || entry->takes_main_args)

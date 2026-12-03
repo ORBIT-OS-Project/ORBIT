@@ -4,7 +4,7 @@
 
 TEST("INC and DEC adjust a word register")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 1, 8, 0),
@@ -22,7 +22,7 @@ TEST("INC and DEC adjust a word register")
 
 TEST("INCL and DECL adjust a long register")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 3, 9, 0),
@@ -41,7 +41,7 @@ TEST("INCL and DECL adjust a long register")
 
 TEST("ADD and SUB operate on integers")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 5, 19, 0),
@@ -63,7 +63,7 @@ TEST("ADD and SUB operate on integers")
 
 TEST("MUL, DIVI and MODI operate on signed integers")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 6, 23, 0),
@@ -87,7 +87,7 @@ TEST("MUL, DIVI and MODI operate on signed integers")
 
 TEST("ADDL and MULL operate on longs")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 8, 17, 0),
@@ -109,7 +109,7 @@ TEST("ADDL and MULL operate on longs")
 
 TEST("SHR and SHL shift word registers")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 4, 15, 0),
@@ -129,7 +129,7 @@ TEST("SHR and SHL shift word registers")
 
 TEST("AND, OR, XOR and NOT apply bitwise operations")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 4, 14, 0),
@@ -149,7 +149,7 @@ TEST("AND, OR, XOR and NOT apply bitwise operations")
 
 TEST("ADDF and ADDD operate on floats and doubles")
 {
-    enum { MAIN = 8 };
+    enum { MAIN = 9 };
     const uint32_t program[] = {
         PROGRAM_HEADER(MAIN),
         FUNCTION_HEADER(0, 8, 13, 0),
@@ -197,7 +197,7 @@ TEST("Numeric conversions read overlapping locals before writing the result")
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         const uint64_t input = cases[i].input;
         const uint32_t program[] = {
-            PROGRAM_HEADER(8),
+            PROGRAM_HEADER(9),
             FUNCTION_HEADER(0, 3, 8, 0),
             INSTRUCTION3(VM_OPCODE_MOVIRL, (uint32_t) input, (uint32_t) (input >> 32), 0),
             INSTRUCTION2(cases[i].opcode, 0, 1),
@@ -227,7 +227,7 @@ TEST("Unrepresentable conversions stop before writing")
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         const uint64_t input = cases[i].input;
         const uint32_t program[] = {
-            PROGRAM_HEADER(8),
+            PROGRAM_HEADER(9),
             FUNCTION_HEADER(0, 4, 12, 0),
             INSTRUCTION3(VM_OPCODE_MOVIRL, (uint32_t) input, (uint32_t) (input >> 32), 0),
             INSTRUCTION2(cases[i].opcode, 0, 2),
@@ -269,7 +269,7 @@ TEST("Integer division by zero and signed overflow stop before writing")
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         const uint32_t program[] = {
-            PROGRAM_HEADER(8),
+            PROGRAM_HEADER(9),
             FUNCTION_HEADER(0, 6, 13, 0),
             INSTRUCTION3(VM_OPCODE_MOVIRL, (uint32_t) cases[i].a, (uint32_t) (cases[i].a >> 32), 0),
             INSTRUCTION3(VM_OPCODE_MOVIRL, (uint32_t) cases[i].b, (uint32_t) (cases[i].b >> 32), 2),
@@ -278,7 +278,7 @@ TEST("Integer division by zero and signed overflow stop before writing")
         };
         vm_task_t task;
         _run(program, sizeof(program), &task);
-        assert(task.current_instruction == BYTE_OFFSET(cases[i].stops ? 21 : 25));
+        assert(task.current_instruction == BYTE_OFFSET(cases[i].stops ? 22 : 26));
         assert(task.locals[4] == (uint32_t) cases[i].expected);
         if (cases[i].opcode == VM_OPCODE_DIVL || cases[i].opcode == VM_OPCODE_DIVUL
             || cases[i].opcode == VM_OPCODE_MODL || cases[i].opcode == VM_OPCODE_MODUL)

@@ -2,18 +2,19 @@
 
 #include "utils.h"
 
-#define CODE(words) BYTE_OFFSET(13u + (words))
+#define CODE(words) BYTE_OFFSET(14u + (words))
 
 static uint8_t *_heap_bytes(vm_task_t *task, uint32_t address)
 {
     assert(address >= VM_HEAP_BASE && address - VM_HEAP_BASE < task->heap_size);
-    return task->heap + (address - VM_HEAP_BASE);
+    uint32_t offset = address - VM_HEAP_BASE;
+    return task->heap_pages[offset / MEM_PAGE_SIZE] + offset % MEM_PAGE_SIZE;
 }
 
 TEST("ALLOCI returns a zeroed heap pointer")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 1, 4, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 8, 0),
         INSTRUCTION0(VM_OPCODE_EXIT),
@@ -32,7 +33,7 @@ TEST("ALLOCI returns a zeroed heap pointer")
 TEST("ALLOCR returns distinct non-overlapping allocations")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 3, 10, 0),
         INSTRUCTION2(VM_OPCODE_MOVIR, 16, 1),
         INSTRUCTION2(VM_OPCODE_ALLOCR, 1, 0),
@@ -50,7 +51,7 @@ TEST("ALLOCR returns distinct non-overlapping allocations")
 TEST("OWAT and ORAT store and read a word at an offset")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 7, 21, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 8, 0),
         INSTRUCTION2(VM_OPCODE_MOVIR, 4, 4),
@@ -73,7 +74,7 @@ TEST("OWAT and ORAT store and read a word at an offset")
 TEST("OWATL and ORATL store and read a long word at an offset")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 10, 25, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 8, 0),
         INSTRUCTION2(VM_OPCODE_MOVIR, 0, 4),
@@ -98,7 +99,7 @@ TEST("OWATL and ORATL store and read a long word at an offset")
 TEST("OWATB and ORATB access individual bytes")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 7, 21, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 8, 0),
         INSTRUCTION2(VM_OPCODE_MOVIR, 5, 4),
@@ -120,7 +121,7 @@ TEST("OWATB and ORATB access individual bytes")
 TEST("REALLOCI grows an allocation in place and keeps its contents")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 7, 27, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 8, 0),
         INSTRUCTION2(VM_OPCODE_MOVRR, 0, 1),
@@ -144,7 +145,7 @@ TEST("REALLOCI grows an allocation in place and keeps its contents")
 TEST("REALLOCR moves an allocation blocked by its neighbour")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 7, 30, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 8, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 8, 3),
@@ -169,7 +170,7 @@ TEST("REALLOCR moves an allocation blocked by its neighbour")
 TEST("REALLOCI that fails clears the register and keeps the allocation")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 6, 17, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 8, 0),
         INSTRUCTION2(VM_OPCODE_MOVRR, 0, 1),
@@ -189,7 +190,7 @@ TEST("REALLOCI that fails clears the register and keeps the allocation")
 TEST("ALLOCI that cannot fit returns the null pointer")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 1, 7, 0),
         INSTRUCTION2(VM_OPCODE_MOVIR, 1, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, UINT32_MAX - 8u, 0),
@@ -206,7 +207,7 @@ TEST("ALLOCI that cannot fit returns the null pointer")
 TEST("FREE ignores the null pointer and stops on a double free")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 2, 10, 0),
         INSTRUCTION1(VM_OPCODE_FREE, 1),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 8, 0),
@@ -224,7 +225,7 @@ TEST("FREE ignores the null pointer and stops on a double free")
 TEST("FREE and REALLOCI reject pointers that do not start an allocation")
 {
     const uint32_t free[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 1, 8, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 32, 0),
         INSTRUCTION1(VM_OPCODE_INC, 0),
@@ -232,7 +233,7 @@ TEST("FREE and REALLOCI reject pointers that do not start an allocation")
         INSTRUCTION0(VM_OPCODE_EXIT),
     };
     const uint32_t resize[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 1, 9, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 32, 0),
         INSTRUCTION1(VM_OPCODE_INC, 0),
@@ -251,7 +252,7 @@ TEST("FREE and REALLOCI reject pointers that do not start an allocation")
 TEST("Freed memory is reused and neighbours merge")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 5, 20, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 16, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 16, 1),
@@ -273,7 +274,7 @@ TEST("Freed memory is reused and neighbours merge")
 TEST("The heap grows for large allocations and stops at their end")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 4, 21, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 100000, 0),
         INSTRUCTION2(VM_OPCODE_MOVIR, 99999, 1),
@@ -287,7 +288,7 @@ TEST("The heap grows for large allocations and stops at their end")
     _run(program, sizeof(program), &task);
 
     assert(task.heap_size >= 100000u);
-    assert(_heap_bytes(&task, task.locals[0])[99999] == 0x5au);
+    assert(*_heap_bytes(&task, task.locals[0] + 99999) == 0x5au);
     assert(task.current_instruction == CODE(16));
     _destroy(&task);
 }
@@ -306,14 +307,14 @@ TEST("Accesses outside of the valid regions stop safely")
     unsigned int i;
     for (i = 0; i < sizeof(addresses) / sizeof(addresses[0]); i++) {
         uint32_t program[] = {
-            PROGRAM_HEADER(8),
+            PROGRAM_HEADER(9),
             FUNCTION_HEADER(0, 2, 8, 0),
             INSTRUCTION2(VM_OPCODE_MOVIR, 0, 0),
             INSTRUCTION3(VM_OPCODE_ORAT, 0, 1, 1),
             INSTRUCTION0(VM_OPCODE_EXIT),
         };
         vm_task_t task;
-        program[14] = addresses[i];
+        program[15] = addresses[i];
         _run(program, sizeof(program), &task);
         assert(task.current_instruction == CODE(3));
         _destroy(&task);
@@ -323,7 +324,7 @@ TEST("Accesses outside of the valid regions stop safely")
 TEST("Constants are readable in memory and reject writes")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER_CONSTANTS(11, 12),
+        PROGRAM_HEADER_CONSTANTS(12, 12),
         8,
         0x11223344,
         0x55667788,
@@ -339,15 +340,15 @@ TEST("Constants are readable in memory and reject writes")
     _run(program, sizeof(program), &task);
 
     assert(task.locals[2] == 0x55667788u);
-    assert(task.program[10] == 0x55667788u);
-    assert(task.current_instruction == BYTE_OFFSET(16u + 13u));
+    assert(task.program[11] == 0x55667788u);
+    assert(task.current_instruction == BYTE_OFFSET(17u + 13u));
     _destroy(&task);
 }
 
 TEST("ADDR points to a local register in memory")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 5, 21, 0),
         INSTRUCTION2(VM_OPCODE_MOVIR, 0x1234, 3),
         INSTRUCTION2(VM_OPCODE_ADDR, 3, 0),
@@ -370,7 +371,7 @@ TEST("ADDR points to a local register in memory")
 TEST("COPY moves bytes between regions and rejects writes to constants")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER_CONSTANTS(11, 12),
+        PROGRAM_HEADER_CONSTANTS(12, 12),
         8,
         0x64636261,
         0x68676665,
@@ -386,14 +387,14 @@ TEST("COPY moves bytes between regions and rejects writes to constants")
     _run(program, sizeof(program), &task);
 
     assert(memcmp(_heap_bytes(&task, task.locals[0]), "abcdefgh", 8) == 0);
-    assert(task.current_instruction == BYTE_OFFSET(16u + 13u));
+    assert(task.current_instruction == BYTE_OFFSET(17u + 13u));
     _destroy(&task);
 }
 
 TEST("Corrupted allocator data cannot escape the heap")
 {
     const uint32_t program[] = {
-        PROGRAM_HEADER(8),
+        PROGRAM_HEADER(9),
         FUNCTION_HEADER(0, 6, 34, 0),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 8, 0),
         INSTRUCTION2(VM_OPCODE_MOVIR, 8, 1),
