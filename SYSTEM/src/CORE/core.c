@@ -18,7 +18,7 @@ bool core_init(core_t *core, mem_allocator_t allocator)
     core->next_task_id = 1;
     core_rsrc_init(core);
     core_task_init(core);
-    if (core_task_mount(core) == CORE_OK)
+    if (core_task_mount(core) == CORE_OK && core_timer_mount(core) == CORE_OK)
         return true;
     core_deinit(core);
     return false;

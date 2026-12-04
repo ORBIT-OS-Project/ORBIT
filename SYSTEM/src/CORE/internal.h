@@ -12,6 +12,7 @@
 
 void core_task_init(core_t *core);
 core_status_t core_task_mount(core_t *core);
+core_status_t core_timer_mount(core_t *core);
 core_status_t core_task_rewrite(
     vm_task_t *task,
     const char *path,
@@ -37,5 +38,6 @@ void vm_release_memory(vm_task_t *task);
 void core_rsrc_init(core_t *core);
 void core_rsrc_deinit(core_t *core);
 void core_rsrc_notify_all(core_t *core);
+bool core_rsrc_job_wait_until(core_rsrc_job_t *job, uint64_t deadline_ms);
 
 #endif

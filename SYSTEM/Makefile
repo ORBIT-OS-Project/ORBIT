@@ -5,8 +5,8 @@ EMITTER_CFLAGS := -std=c89 -Wall -Wextra
 BUILD_DIR ?= build
 VM_TEST_SRCS := test/callstack_tests.c test/arith_tests.c test/jump_tests.c test/fib_tests.c test/memory_tests.c test/resource_tests.c test/safety_tests.c test/surface_tests.c test/ogd_tests.c
 VM_TEST_BINS := $(patsubst test/%_tests.c,$(BUILD_DIR)/%_tests,$(VM_TEST_SRCS))
-VM_SRCS := $(LIBS_DIR)/libmemory.c src/CORE/core.c src/CORE/tasks.c src/CORE/rsmgr.c src/TMPFS/tmpfs.c src/VM/vm.c src/GFX/gfx.c
-VM_HEADERS := $(LIBS_DIR)/libtest.h $(LIBS_DIR)/libmemory.h test/utils.h include/CORE/core.h include/CORE/hal.h include/CORE/rsmgr.h include/CORE/fs.h include/CORE/tasks.h include/TMPFS/tmpfs.h include/VM/vm.h include/GFX/gfx.h src/CORE/internal.h
+VM_SRCS := $(LIBS_DIR)/libmemory.c src/CORE/core.c src/CORE/tasks.c src/CORE/rsmgr.c src/CORE/timer.c src/TMPFS/tmpfs.c src/VM/vm.c src/GFX/gfx.c
+VM_HEADERS := $(LIBS_DIR)/libtest.h $(LIBS_DIR)/libmemory.h test/utils.h include/CORE/core.h include/CORE/hal.h include/CORE/rsmgr.h include/CORE/fs.h include/CORE/tasks.h include/CORE/timer.h include/TMPFS/tmpfs.h include/VM/vm.h include/GFX/gfx.h src/CORE/internal.h
 EMITTER_TEST_SRC := test/emitter_tests.c
 EMITTER_TEST_BIN := $(BUILD_DIR)/emitter_tests
 EMITTER_SRCS := src/VM/emitter.c $(LIBS_DIR)/libmemory.c

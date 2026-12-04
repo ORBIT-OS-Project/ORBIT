@@ -34,6 +34,8 @@ struct _core
 {
     bool running;
     mem_allocator_t allocator;
+    uint64_t timer_ticks;
+    uint32_t timer_frequency_hz;
     core_rsrc_worker_t *rsrc_workers;
     struct _core_rsrc_mount *rsrc_mounts;
     mem_pool_t rsrc_handles;

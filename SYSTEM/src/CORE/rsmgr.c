@@ -41,6 +41,7 @@ struct _core_rsrc_job
     core_rsrc_worker_t *worker;
     hal_context_t *context;
     bool finished, parked, signaled;
+    uint64_t deadline_ms;
     core_rsrc_request_t request;
     core_rsrc_result_t result;
     bool cancelled;
@@ -63,7 +64,9 @@ struct _core_rsrc_worker
     uint32_t next_sub_id;
     hal_context_t *context;
     hal_signal_t *signal;
+    hal_signal_t *work_signal;
     bool running;
+    bool sleeping;
     bool stop;
     bool exited;
     struct _core_rsrc_worker *next_worker;
@@ -98,20 +101,29 @@ void core_rsrc_notify_all(core_t *core)
 {
     core_rsrc_worker_t *worker;
     hal_lock_acquire(&_rsrc_lock);
-    for (worker = core->rsrc_workers; worker != NULL; worker = worker->next_worker)
+    for (worker = core->rsrc_workers; worker != NULL; worker = worker->next_worker) {
         hal_signal_raise(worker->signal);
+        if (worker->sleeping)
+            hal_signal_raise(worker->work_signal);
+    }
     hal_lock_release(&_rsrc_lock);
 }
 
 bool core_rsrc_job_wait(core_rsrc_job_t *job)
 {
+    return core_rsrc_job_wait_until(job, UINT64_MAX);
+}
+
+bool core_rsrc_job_wait_until(core_rsrc_job_t *job, uint64_t deadline_ms)
+{
     vm_task_t *task = job->worker->task;
     if (job->context == NULL) {
-        core_rsrc_task_wait(task, UINT64_MAX);
+        core_rsrc_task_wait(task, deadline_ms);
     } else {
         hal_lock_acquire(&_rsrc_lock);
         job->parked = !job->signaled && !job->worker->stop;
         job->signaled = false;
+        job->deadline_ms = deadline_ms;
         hal_lock_release(&_rsrc_lock);
     }
     return core_rsrc_job_yield(job) && core_is_running(task->core);
@@ -126,6 +138,8 @@ void core_rsrc_job_wake(core_rsrc_job_t *job)
         hal_signal_raise(worker->signal);
     else if (job->parked) {
         job->parked = false;
+        if (worker->sleeping)
+            hal_signal_raise(worker->work_signal);
         start = !worker->running;
         worker->running = true;
     } else
@@ -211,7 +225,7 @@ static core_rsrc_job_t *_find_job_locked(core_rsrc_worker_t *worker, core_rsrc_s
     return NULL;
 }
 
-static core_rsrc_job_t *_next_job_locked(core_rsrc_worker_t *worker)
+static core_rsrc_job_t *_next_job_locked(core_rsrc_worker_t *worker, uint64_t *deadline_ms)
 {
     core_rsrc_job_t *job, *start;
     if (worker->subs_head == NULL)
@@ -220,9 +234,16 @@ static core_rsrc_job_t *_next_job_locked(core_rsrc_worker_t *worker)
                                                                    : worker->subs_head;
     job = start;
     do {
-        if (job->context != NULL && !job->parked) {
-            worker->cursor = job;
-            return job;
+        if (job->context != NULL) {
+            if (job->parked && job->deadline_ms != UINT64_MAX
+                && (!core_is_running(worker->core) || job->deadline_ms <= hal_monotonic_ms()))
+                job->parked = false;
+            if (!job->parked) {
+                worker->cursor = job;
+                return job;
+            }
+            if (job->deadline_ms < *deadline_ms)
+                *deadline_ms = job->deadline_ms;
         }
         job = job->next != NULL ? job->next : worker->subs_head;
     } while (job != start);
@@ -545,12 +566,18 @@ static void _worker_run(void *argument)
     core_rsrc_worker_t *worker = argument;
     for (;;) {
         core_rsrc_job_t *job;
+        uint64_t deadline_ms = UINT64_MAX;
         hal_lock_acquire(&_rsrc_lock);
-        job = _next_job_locked(worker);
+        worker->sleeping = false;
+        job = _next_job_locked(worker, &deadline_ms);
         if (job == NULL) {
-            worker->running = false;
+            worker->sleeping = deadline_ms != UINT64_MAX;
+            worker->running = worker->sleeping;
             hal_lock_release(&_rsrc_lock);
-            return;
+            if (deadline_ms == UINT64_MAX)
+                return;
+            hal_signal_wait(worker->work_signal, deadline_ms);
+            continue;
         }
         job->cancelled = worker->stop;
         hal_lock_release(&_rsrc_lock);
@@ -571,6 +598,8 @@ static void _worker_stop(core_rsrc_worker_t *worker)
     bool running, resume = false;
     hal_lock_acquire(&_rsrc_lock);
     worker->stop = true;
+    if (worker->sleeping)
+        hal_signal_raise(worker->work_signal);
     for (job = worker->subs_head; job != NULL; job = job->next) {
         resume |= job->parked;
         job->parked = false;
@@ -614,6 +643,8 @@ static void _worker_free(core_rsrc_worker_t *worker)
         hal_context_destroy(worker->context);
     if (worker->signal != NULL)
         hal_signal_destroy(worker->signal);
+    if (worker->work_signal != NULL)
+        hal_signal_destroy(worker->work_signal);
     mem_arena_deinit(&worker->scratch);
     mem_freelist_deinit(&worker->strings);
     hal_lock_acquire(&_rsrc_lock);
@@ -645,7 +676,8 @@ core_status_t core_rsrc_task_init(vm_task_t *task)
     worker->next_handle = 1;
     worker->next_sub_id = 1;
     worker->context = hal_context_create(NULL, NULL);
-    if (worker->context == NULL || (worker->signal = hal_signal_create()) == NULL) {
+    if (worker->context == NULL || (worker->signal = hal_signal_create()) == NULL
+        || (worker->work_signal = hal_signal_create()) == NULL) {
         _worker_free(worker);
         return CORE_ERROR_NO_MEMORY;
     }
@@ -917,6 +949,8 @@ core_status_t core_rsrc_submit(
     start = !worker->running;
     if (start)
         worker->running = true;
+    if (worker->sleeping)
+        hal_signal_raise(worker->work_signal);
     hal_lock_release(&_rsrc_lock);
     *out_sub = id;
     if (!start)

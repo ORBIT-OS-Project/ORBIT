@@ -65,6 +65,12 @@ struct _hal_signal
 
 static void (*_wait_hook)(void);
 static unsigned _blocked_waits;
+static uint64_t _monotonic_ms;
+
+uint64_t hal_monotonic_ms(void)
+{
+    return _monotonic_ms;
+}
 
 hal_signal_t *hal_signal_create(void)
 {
@@ -86,11 +92,12 @@ void hal_signal_raise(hal_signal_t *signal)
 
 void hal_signal_wait(hal_signal_t *signal, uint64_t deadline_ms)
 {
-    (void) deadline_ms;
     if (!signal->pending) {
         ++_blocked_waits;
         if (_wait_hook != NULL)
             _wait_hook();
+        if (!signal->pending && deadline_ms != UINT64_MAX && _monotonic_ms < deadline_ms)
+            _monotonic_ms = deadline_ms;
     }
     signal->pending = false;
 }

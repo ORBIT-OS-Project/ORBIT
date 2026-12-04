@@ -1,6 +1,7 @@
 #include "libtest.h"
 #include "resource_utils.h"
 #include <CORE/tasks.h>
+#include <CORE/timer.h>
 #include <INPUT/input.h>
 #include <stdio.h>
 
@@ -359,6 +360,145 @@ TEST("SPAWN instruction creates a task")
     vm_run(&task);
     assert(task.locals[5] == 0);
     assert(task.locals[4] != CORE_RSRC_INVALID);
+    _destroy(&task);
+}
+
+TEST("Timer exposes ticks and frequency through separate operations")
+{
+    const uint32_t program[] = {
+        PROGRAM_HEADER(9),
+        FUNCTION_HEADER(0, 1, 1, 0),
+        INSTRUCTION0(VM_OPCODE_EXIT),
+    };
+    const uint8_t expected[] = {2, 0, 0, 0, 1, 0, 0, 0};
+    const uint8_t frequency[] = {0xe8, 3, 0, 0};
+    const uint8_t unconfigured[sizeof(expected)] = {0};
+    vm_task_t task;
+    core_rsrc_handle_t handle;
+    void *output;
+    uint32_t size;
+
+    _init_task(program, sizeof(program), &task);
+    assert(
+        _open_path(&task, CORE_TIMER_PATH "/child", CORE_FS_RIGHT_READ, &handle)
+        == CORE_ERROR_NOT_FOUND);
+    assert(
+        _open_path(&task, CORE_TIMER_PATH, CORE_FS_RIGHT_WRITE, &handle)
+        == CORE_ERROR_PERMISSION_DENIED);
+    assert(_open_path(&task, CORE_TIMER_PATH, CORE_FS_RIGHT_READ, &handle) == CORE_OK);
+
+    core_timer_tick(task.core, 1);
+    assert(
+        _control_handle(
+            &task, handle, CORE_TIMER_OP_READ, NULL, 0, sizeof(unconfigured), &output, &size)
+        == CORE_OK);
+    assert(size == sizeof(unconfigured) && memcmp(output, unconfigured, size) == 0);
+    assert(
+        _control_handle(
+            &task, handle, CORE_TIMER_OP_GET_FREQUENCY, NULL, 0, sizeof(frequency), &output, &size)
+        == CORE_OK);
+    assert(size == sizeof(frequency) && memcmp(output, unconfigured, size) == 0);
+
+    assert(core_timer_set_frequency(task.core, 0) == CORE_ERROR_INVALID_ARGUMENT);
+    assert(core_timer_set_frequency(task.core, 1000) == CORE_OK);
+    core_timer_tick(task.core, UINT64_C(0x100000000));
+    assert(core_timer_set_frequency(task.core, 1000) == CORE_OK);
+    assert(core_timer_set_frequency(task.core, 100) == CORE_ERROR_BUSY);
+    core_timer_tick(task.core, 2);
+
+    assert(
+        _control_handle(
+            &task, handle, CORE_TIMER_OP_READ, NULL, 0, sizeof(expected) - 1, &output, &size)
+        == CORE_ERROR_OUT_OF_RANGE);
+    assert(
+        _control_handle(
+            &task, handle, CORE_TIMER_OP_READ, expected, 1, sizeof(expected), &output, &size)
+        == CORE_ERROR_INVALID_ARGUMENT);
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(
+            _control_handle(
+                &task, handle, CORE_TIMER_OP_READ, NULL, 0, sizeof(expected), &output, &size)
+            == CORE_OK);
+        assert(size == sizeof(expected) && memcmp(output, expected, size) == 0);
+    }
+    assert(
+        _control_handle(
+            &task, handle, CORE_TIMER_OP_GET_FREQUENCY, NULL, 0, sizeof(frequency), &output, &size)
+        == CORE_OK);
+    assert(size == sizeof(frequency) && memcmp(output, frequency, size) == 0);
+    _destroy(&task);
+}
+
+static vm_task_t *_timer_task;
+static core_rsrc_handle_t _timer_handle;
+static core_rsrc_sub_t _timer_wait_sub, _timer_read_sub;
+
+static void _check_timer_read(void)
+{
+    core_status_t status;
+    assert(core_rsrc_wait(_timer_task, &_timer_read_sub, 1, 0, &status) == CORE_OK);
+    assert(status == CORE_OK);
+    assert(core_rsrc_wait(_timer_task, &_timer_wait_sub, 1, 0, &status) == CORE_OK);
+    assert(status == CORE_ERROR_BUSY);
+    _wait_hook = NULL;
+}
+
+static void _queue_timer_read(void)
+{
+    core_status_t status;
+    const core_rsrc_request_t request
+        = {.op = CORE_RSRC_CONTROL, .handle = _timer_handle, .command = CORE_TIMER_OP_READ};
+    assert(core_rsrc_wait(_timer_task, &_timer_wait_sub, 1, 0, &status) == CORE_OK);
+    assert(status == CORE_ERROR_BUSY);
+    assert(core_rsrc_submit(_timer_task, &request, &_timer_read_sub) == CORE_OK);
+    _wait_hook = _check_timer_read;
+}
+
+TEST("Timer waits use milliseconds and leave other operations runnable")
+{
+    const uint32_t program[] = {
+        PROGRAM_HEADER(9),
+        FUNCTION_HEADER(0, 1, 1, 0),
+        INSTRUCTION0(VM_OPCODE_EXIT),
+    };
+    const uint8_t zero[4] = {0};
+    const uint8_t duration[4] = {25, 0, 0, 0};
+    vm_task_t task;
+    void *output;
+    uint32_t size;
+    core_rsrc_result_t result;
+
+    _init_task(program, sizeof(program), &task);
+    _timer_task = &task;
+    assert(_open_path(&task, CORE_TIMER_PATH, CORE_FS_RIGHT_READ, &_timer_handle) == CORE_OK);
+    _monotonic_ms = 100;
+    assert(
+        _control_handle(&task, _timer_handle, CORE_TIMER_OP_WAIT, duration, 1, 0, &output, &size)
+        == CORE_ERROR_INVALID_ARGUMENT);
+    assert(
+        _control_handle(&task, _timer_handle, CORE_TIMER_OP_WAIT, zero, sizeof(zero), 0, &output, &size)
+        == CORE_OK);
+    assert(_monotonic_ms == 100 && size == 0);
+    assert(
+        _control_handle(
+            &task, _timer_handle, CORE_TIMER_OP_WAIT, duration, sizeof(duration), 0, &output, &size)
+        == CORE_OK);
+    assert(_monotonic_ms == 125 && size == 0);
+
+    const core_rsrc_request_t request
+        = {.op = CORE_RSRC_CONTROL,
+           .handle = _timer_handle,
+           .command = CORE_TIMER_OP_WAIT,
+           .bytes = duration,
+           .byte_count = sizeof(duration)};
+    _defer_workers = true;
+    assert(core_rsrc_submit(&task, &request, &_timer_wait_sub) == CORE_OK);
+    _wait_hook = _queue_timer_read;
+    _run_pending_workers();
+    _defer_workers = false;
+    assert(_wait_hook == NULL && _monotonic_ms == 150);
+    assert(core_rsrc_take(&task, _timer_wait_sub, 0, &result, _scratch()) == CORE_OK);
+    assert(result.status == CORE_OK && result.byte_count == 0);
     _destroy(&task);
 }
 
