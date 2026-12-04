@@ -7,34 +7,43 @@
 
 #include "internal.h"
 
-static uint32_t _hit(const ogd_document_t *doc, const _ogd_box_t *boxes, int x, int y)
+static const _ogd_box_t *_find_box(const _ogd_box_t *boxes, const _ogd_node_t *node)
 {
-    uint32_t hit = OGD_NO_NODE;
-    for (uint32_t i = 0; i < doc->count;) {
+    if (node != NULL)
+        for (uint32_t i = 0; i < boxes[0].end; ++i)
+            if (boxes[i].node == node)
+                return &boxes[i];
+    return NULL;
+}
+
+static const _ogd_box_t *_hit(const _ogd_box_t *boxes, int x, int y)
+{
+    const _ogd_box_t *hit = NULL;
+    for (uint32_t i = 0; i < boxes[0].end;) {
         gfx_rect_t clip = boxes[i].clip;
         if (x < clip.x || y < clip.y || (int64_t) x >= (int64_t) clip.x + clip.width
             || (int64_t) y >= (int64_t) clip.y + clip.height) {
             i = boxes[i].end;
             continue;
         }
-        uint32_t flags = doc->nodes[i].header.flags;
+        uint32_t flags = boxes[i].node->header.flags;
         if ((flags & OGD_NODE_FLAG_DISABLED) != 0) {
-            hit = i;
+            hit = &boxes[i];
             i = boxes[i].end;
             continue;
         }
-        if ((flags & OGD_NODE_FLAG_SCROLLABLE) != 0 || ogd_focusable(doc, i))
-            hit = i;
+        if ((flags & OGD_NODE_FLAG_SCROLLABLE) != 0 || ogd_focusable(boxes[i].node))
+            hit = &boxes[i];
         ++i;
     }
     return hit;
 }
 
-static bool _shows_hover(const ogd_document_t *doc, uint32_t index)
+static bool _shows_hover(const _ogd_node_t *target)
 {
-    if (index == OGD_NO_NODE)
+    if (target == NULL)
         return false;
-    const ogd_node_t *node = &doc->nodes[index].header;
+    const ogd_node_t *node = &target->header;
     return (node->flags & OGD_NODE_FLAG_DISABLED) == 0
            && (node->type == OGD_NODE_BUTTON || node->type == OGD_NODE_CHECKBOX
                || node->type == OGD_NODE_SLIDER);
@@ -104,8 +113,8 @@ bool ogd_document_pointer(
     if (doc == NULL)
         return false;
     if (phase == OGD_POINTER_LEAVE) {
-        bool changed = _shows_hover(doc, doc->hover) || _shows_hover(doc, doc->pressed);
-        doc->hover = doc->pressed = OGD_NO_NODE;
+        bool changed = _shows_hover(doc->hover) || _shows_hover(doc->pressed);
+        doc->hover = doc->pressed = NULL;
         return changed;
     }
     mem_arena_temp_t temp = mem_arena_temp_begin(scratch);
@@ -113,33 +122,33 @@ bool ogd_document_pointer(
     if (boxes == NULL) {
         mem_arena_temp_end(temp);
         if (phase == OGD_POINTER_RELEASE) {
-            bool changed = doc->pressed != OGD_NO_NODE;
-            doc->pressed = OGD_NO_NODE;
+            bool changed = doc->pressed != NULL;
+            doc->pressed = NULL;
             return changed;
         }
         return false;
     }
 
-    uint32_t hit = _hit(doc, boxes, x, y);
-    bool changed = doc->hover != hit && (_shows_hover(doc, doc->hover) || _shows_hover(doc, hit));
+    const _ogd_box_t *hit_box = _hit(boxes, x, y);
+    _ogd_node_t *hit = hit_box == NULL ? NULL : hit_box->node;
+    bool changed = doc->hover != hit && (_shows_hover(doc->hover) || _shows_hover(hit));
     doc->hover = hit;
-    if (phase == OGD_POINTER_PRESS && hit != OGD_NO_NODE
-        && (doc->nodes[hit].header.flags & OGD_NODE_FLAG_DISABLED) == 0) {
+    if (phase == OGD_POINTER_PRESS && hit != NULL
+        && (hit->header.flags & OGD_NODE_FLAG_DISABLED) == 0) {
         doc->pressed = hit;
         changed = true;
-        if (ogd_focusable(doc, hit)) {
-            uint32_t caret = doc->nodes[hit].header.type == OGD_NODE_TEXT_INPUT
-                                 ? ogd_text_pointer(doc, hit, boxes[hit].inner, x, y)
+        if (ogd_focusable(hit)) {
+            uint32_t caret = hit->header.type == OGD_NODE_TEXT_INPUT
+                                 ? ogd_text_pointer(doc, hit, hit_box->inner, x, y)
                                  : 0;
             bool extend = doc->focus == hit && (modifiers & OGD_MOD_SHIFT) != 0;
             ogd_set_focus(doc, hit);
             _select(doc, caret, extend);
         }
     }
-    uint32_t pressed = doc->pressed;
-    if (pressed != OGD_NO_NODE) {
-        _ogd_node_t *node = doc->nodes + pressed;
-        const _ogd_box_t *box = boxes + pressed;
+    const _ogd_box_t *box = doc->pressed == hit ? hit_box : _find_box(boxes, doc->pressed);
+    if (box != NULL) {
+        _ogd_node_t *node = box->node;
         uint32_t type = node->header.type;
         if (type == OGD_NODE_SLIDER) {
             if (_point_slider(node, box->inner, x, y)) {
@@ -149,20 +158,20 @@ bool ogd_document_pointer(
         } else if (
             type == OGD_NODE_TEXT_INPUT && phase != OGD_POINTER_PRESS
             && (x != doc->pointer_x || y != doc->pointer_y))
-            changed |= _select(doc, ogd_text_pointer(doc, pressed, box->inner, x, y), true);
+            changed |= _select(doc, ogd_text_pointer(doc, node, box->inner, x, y), true);
         else if ((node->header.flags & OGD_NODE_FLAG_SCROLLABLE) != 0 && phase != OGD_POINTER_PRESS) {
             changed |= _scroll(node, box, OGD_X, (int64_t) doc->pointer_x - x);
             changed |= _scroll(node, box, OGD_Y, (int64_t) doc->pointer_y - y);
         }
         if (phase == OGD_POINTER_RELEASE) {
-            if (hit == pressed) {
+            if (hit == node) {
                 if (type == OGD_NODE_CHECKBOX) {
                     _toggle(node);
                     *event = (ogd_event_t){OGD_EVENT_CHANGE, node->header.id};
                 } else if (type == OGD_NODE_BUTTON)
                     *event = (ogd_event_t){OGD_EVENT_ACTIVATE, node->header.id};
             }
-            doc->pressed = OGD_NO_NODE;
+            doc->pressed = NULL;
             changed = true;
         }
     }
@@ -312,26 +321,27 @@ static bool _text_key(
 
 static bool _tab(ogd_document_t *doc, const _ogd_box_t *boxes, bool backward)
 {
-    uint32_t index = doc->focus;
-    for (uint32_t i = 0; i < doc->count; ++i) {
-        index = backward ? (index == OGD_NO_NODE || index == 0 ? doc->count - 1u : index - 1u)
-                         : (index == OGD_NO_NODE || index + 1u == doc->count ? 0 : index + 1u);
-        if (boxes[index].clip.width > 0 && boxes[index].clip.height > 0 && ogd_focusable(doc, index))
-            return ogd_set_focus(doc, index);
+    const _ogd_box_t *focus = _find_box(boxes, doc->focus);
+    uint32_t count = boxes[0].end;
+    uint32_t index = focus != NULL ? (uint32_t) (focus - boxes) : backward ? 0 : count - 1u;
+    for (uint32_t i = 0; i < count; ++i) {
+        index = backward ? (index == 0 ? count - 1u : index - 1u)
+                         : (index + 1u == count ? 0 : index + 1u);
+        if (boxes[index].clip.width > 0 && boxes[index].clip.height > 0
+            && ogd_focusable(boxes[index].node))
+            return ogd_set_focus(doc, boxes[index].node);
     }
     return false;
 }
 
-static bool _page(ogd_document_t *doc, const _ogd_box_t *boxes, uint32_t index, bool forward)
+static bool _page(const _ogd_box_t *box, bool forward)
 {
-    for (; index != OGD_NO_NODE; index = ogd_parent(doc, index)) {
-        const _ogd_box_t *box = boxes + index;
-        if ((doc->nodes[index].header.flags & (OGD_NODE_FLAG_HIDDEN | OGD_NODE_FLAG_DISABLED)) != 0)
+    for (; box != NULL; box = box->parent) {
+        if ((box->node->header.flags & (OGD_NODE_FLAG_HIDDEN | OGD_NODE_FLAG_DISABLED)) != 0)
             return false;
         _ogd_axis_t axis = box->scroll_max[OGD_Y] > 0 ? OGD_Y : OGD_X;
         int span = axis == OGD_Y ? box->inner.height : box->inner.width;
-        if (box->scroll_max[axis] != 0
-            && _scroll(doc->nodes + index, box, axis, forward ? span : -span))
+        if (box->scroll_max[axis] != 0 && _scroll(box->node, box, axis, forward ? span : -span))
             return true;
     }
     return false;
@@ -352,10 +362,10 @@ bool ogd_document_key(
     uint32_t key = event.key;
     bool activate = key == ' ' || key == INPUT_KEY_ENTER || key == INPUT_KEY_PAD_ENTER;
     if (!event.pressed) {
-        if (doc->key_pressed == OGD_NO_NODE || key != doc->activation_key)
+        if (doc->key_pressed == NULL || key != doc->activation_key)
             return false;
-        _ogd_node_t *node = doc->nodes + doc->key_pressed;
-        doc->key_pressed = OGD_NO_NODE;
+        _ogd_node_t *node = doc->key_pressed;
+        doc->key_pressed = NULL;
         if (node->header.type == OGD_NODE_CHECKBOX) {
             _toggle(node);
             *output = (ogd_event_t){OGD_EVENT_CHANGE, node->header.id};
@@ -365,10 +375,10 @@ bool ogd_document_key(
     }
     if ((modifiers & OGD_MOD_ALT) != 0)
         return false;
-    uint32_t index = doc->focus;
+    _ogd_node_t *node = doc->focus;
     bool tab = key == INPUT_KEY_TAB;
     bool page = key == INPUT_KEY_PAGE_UP || key == INPUT_KEY_PAGE_DOWN;
-    bool text = index != OGD_NO_NODE && doc->nodes[index].header.type == OGD_NODE_TEXT_INPUT;
+    bool text = node != NULL && node->header.type == OGD_NODE_TEXT_INPUT;
     bool text_navigation = text
                            && (key == INPUT_KEY_HOME || key == INPUT_KEY_END || key == INPUT_KEY_UP
                                || key == INPUT_KEY_DOWN);
@@ -383,19 +393,18 @@ bool ogd_document_key(
         bool changed = false;
         if (tab)
             changed = _tab(doc, boxes, (modifiers & OGD_MOD_SHIFT) != 0);
-        else if (page)
-            changed = _page(doc, boxes, index, key == INPUT_KEY_PAGE_DOWN)
-                      || _page(doc, boxes, doc->hover, key == INPUT_KEY_PAGE_DOWN)
-                      || _page(doc, boxes, 0, key == INPUT_KEY_PAGE_DOWN);
-        else
-            inner = boxes[index].inner;
+        else if (page) {
+            bool forward = key == INPUT_KEY_PAGE_DOWN;
+            changed = _page(_find_box(boxes, node), forward)
+                      || _page(_find_box(boxes, doc->hover), forward) || _page(boxes, forward);
+        } else
+            inner = _find_box(boxes, node)->inner;
         mem_arena_temp_end(temp);
         if (!text_navigation)
             return changed;
     }
-    if (index == OGD_NO_NODE)
+    if (node == NULL)
         return false;
-    _ogd_node_t *node = doc->nodes + index;
     if (text) {
         if ((key == INPUT_KEY_ENTER || key == INPUT_KEY_PAD_ENTER)
             && (node->header.flags & OGD_NODE_FLAG_MULTILINE) == 0
@@ -406,8 +415,8 @@ bool ogd_document_key(
         return _text_key(heap, doc, node, inner, key, modifiers, output);
     }
     if (activate && (node->header.type == OGD_NODE_BUTTON || node->header.type == OGD_NODE_CHECKBOX)
-        && doc->key_pressed == OGD_NO_NODE) {
-        doc->key_pressed = index;
+        && doc->key_pressed == NULL) {
+        doc->key_pressed = node;
         doc->activation_key = key;
         return true;
     }

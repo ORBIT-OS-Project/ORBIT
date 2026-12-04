@@ -114,7 +114,7 @@ static _ogd_text_t _text(const _ogd_node_t *node)
             .multiline = (flags & OGD_NODE_FLAG_MULTILINE) != 0,
             .wrap = (flags & OGD_NODE_FLAG_WRAP) != 0,
             .password = (flags & OGD_NODE_FLAG_PASSWORD) != 0};
-    if (node->depth == 0 || node->header.label_size == 0
+    if (node->parent == NULL || node->header.label_size == 0
         || (type != OGD_NODE_CONTAINER && type != OGD_NODE_TEXT && type != OGD_NODE_BUTTON
             && type != OGD_NODE_CHECKBOX))
         return (_ogd_text_t){0};
@@ -130,8 +130,8 @@ void ogd_document_title(const ogd_document_t *document, char *title, size_t size
     size_t written = 0;
     if (size == 0)
         return;
-    if (document != NULL && document->nodes[0].header.label_size != 0) {
-        const _ogd_node_t *root = document->nodes;
+    if (document != NULL && document->root->header.label_size != 0) {
+        const _ogd_node_t *root = document->root;
         _ogd_text_t label
             = {.bytes = root->payload + root->data_size, .size = root->header.label_size};
         uint32_t at = 0;
@@ -148,7 +148,7 @@ static int _inset(const _ogd_node_t *node)
 
 static int _caption(const _ogd_node_t *node)
 {
-    return node->header.type == OGD_NODE_CONTAINER && node->depth != 0
+    return node->header.type == OGD_NODE_CONTAINER && node->parent != NULL
                    && node->header.label_size != 0
                ? GFX_TEXT_HEIGHT + OGD_CAPTION_GAP
                : 0;
@@ -234,10 +234,9 @@ static uint32_t _alignment(const _ogd_node_t *node)
 
 static void _measure(_ogd_layout_t *layout, _ogd_axis_t axis)
 {
-    const _ogd_node_t *nodes = layout->document->nodes;
     uint32_t index = layout->document->count;
     while (index-- != 0) {
-        const _ogd_node_t *node = nodes + index;
+        const _ogd_node_t *node = layout->boxes[index].node;
         _ogd_box_t *box = layout->boxes + index;
         ogd_semantic_size_t size = _semantic(node, axis);
         int64_t preferred = 0;
@@ -251,7 +250,7 @@ static void _measure(_ogd_layout_t *layout, _ogd_axis_t axis)
             bool main = _main_axis(node, axis), first = true;
             int gap = main ? _extent(ogd_word(node->payload)) : 0;
             for (uint32_t child = index + 1u; child < box->end; child = layout->boxes[child].end) {
-                if (_hidden(nodes + child))
+                if (_hidden(layout->boxes[child].node))
                     continue;
                 int extent = layout->boxes[child].preferred;
                 if (main) {
@@ -274,7 +273,7 @@ static void _measure(_ogd_layout_t *layout, _ogd_axis_t axis)
 
 static int _preferred(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis, int available)
 {
-    ogd_semantic_size_t size = _semantic(layout->document->nodes + index, axis);
+    ogd_semantic_size_t size = _semantic(layout->boxes[index].node, axis);
     return size.type == OGD_SEMANTIC_SIZE_PERCENTAGE
                ? (int) ((int64_t) available * size.value / 100)
                : layout->boxes[index].preferred;
@@ -282,7 +281,7 @@ static int _preferred(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis, i
 
 static int _protected(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis, int size)
 {
-    ogd_semantic_size_t semantic = _semantic(layout->document->nodes + index, axis);
+    ogd_semantic_size_t semantic = _semantic(layout->boxes[index].node, axis);
     _ogd_box_t *box = layout->boxes + index;
     if (axis == OGD_X && box->wrap_width != 0)
         return _min(size, box->wrap_width);
@@ -291,8 +290,7 @@ static int _protected(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis, i
 
 static void _place(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis)
 {
-    const _ogd_node_t *nodes = layout->document->nodes;
-    const _ogd_node_t *node = nodes + index;
+    const _ogd_node_t *node = layout->boxes[index].node;
     _ogd_box_t *parent = layout->boxes + index;
     bool main = _main_axis(node, axis), first = true;
     bool scroll = (node->header.flags & OGD_NODE_FLAG_SCROLLABLE) != 0;
@@ -304,7 +302,7 @@ static void _place(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis)
     int cursor = _position((int64_t) parent->position[axis] + lead);
     for (child = index + 1u; child < parent->end; child = layout->boxes[child].end) {
         _ogd_box_t *box = layout->boxes + child;
-        if (_hidden(nodes + child))
+        if (_hidden(layout->boxes[child].node))
             continue;
         int size = _preferred(layout, child, axis, available);
         int minimum = _protected(layout, child, axis, size);
@@ -316,7 +314,7 @@ static void _place(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis)
             size = _max(available, minimum);
         else if (
             alignment == OGD_ALIGNMENT_STRETCH
-            && _semantic(nodes + child, axis).type != OGD_SEMANTIC_SIZE_FIXED)
+            && _semantic(layout->boxes[child].node, axis).type != OGD_SEMANTIC_SIZE_FIXED)
             size = _max(size, available);
         box->size[axis] = size;
     }
@@ -325,7 +323,7 @@ static void _place(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis)
         overflow = flex;
     for (child = index + 1u; child < parent->end; child = layout->boxes[child].end) {
         _ogd_box_t *box = layout->boxes + child;
-        if (_hidden(nodes + child))
+        if (_hidden(layout->boxes[child].node))
             continue;
         if (main) {
             if (overflow != 0) {
@@ -372,7 +370,7 @@ static gfx_rect_t _inset_rect(gfx_rect_t rect, int x, int y)
 
 static void _geometry(_ogd_layout_t *layout, uint32_t index, gfx_rect_t viewport, gfx_rect_t clip)
 {
-    const _ogd_node_t *node = layout->document->nodes + index;
+    const _ogd_node_t *node = layout->boxes[index].node;
     _ogd_box_t *box = layout->boxes + index;
     if (_hidden(node))
         return;
@@ -472,12 +470,13 @@ static void _text_offset(_ogd_text_t text, gfx_rect_t area, uint32_t caret, int 
     }
 }
 
-uint32_t ogd_text_pointer(const ogd_document_t *doc, uint32_t index, gfx_rect_t inner, int x, int y)
+uint32_t ogd_text_pointer(
+    const ogd_document_t *doc, const _ogd_node_t *node, gfx_rect_t inner, int x, int y)
 {
-    _ogd_text_t text = _text(doc->nodes + index);
+    _ogd_text_t text = _text(node);
     gfx_rect_t area = _text_area(inner);
     int sx = 0, sy = 0;
-    if (index == doc->focus)
+    if (node == doc->focus)
         _text_offset(text, area, doc->caret, &sx, &sy);
     int row = _max(0, y - area.y + sy) / GFX_TEXT_HEIGHT;
     for (uint32_t start = 0;;) {
@@ -490,7 +489,7 @@ uint32_t ogd_text_pointer(const ogd_document_t *doc, uint32_t index, gfx_rect_t 
 
 uint32_t ogd_text_navigation(const ogd_document_t *doc, gfx_rect_t inner, uint32_t key)
 {
-    _ogd_text_t text = _text(doc->nodes + doc->focus);
+    _ogd_text_t text = _text(doc->focus);
     int width = _text_area(inner).width;
     for (uint32_t start = 0, previous = UINT32_MAX;;) {
         _ogd_line_t line = _line(text, start, width);
@@ -682,8 +681,8 @@ static void _draw_range(
 static void _paint(const _ogd_layout_t *layout, gfx_framebuffer_t *fb, uint32_t i, bool focused)
 {
     const ogd_document_t *doc = layout->document;
-    const _ogd_node_t *node = doc->nodes + i;
     const _ogd_box_t *box = layout->boxes + i;
+    const _ogd_node_t *node = box->node;
     uint32_t type = node->header.type;
     gfx_rect_t saved = fb->clip;
     gfx_rect_t area = box->area;
@@ -692,9 +691,9 @@ static void _paint(const _ogd_layout_t *layout, gfx_framebuffer_t *fb, uint32_t 
     gfx_color_t fg = _color(node->header.foreground);
     gfx_color_t bg = GFX_PRIMARY_COLOR;
     gfx_color_t outline = GFX_SECONDARY_COLOR;
-    bool has_focus = focused && doc->focus == i;
+    bool has_focus = focused && doc->focus == node;
     bool enabled = (node->header.flags & OGD_NODE_FLAG_DISABLED) == 0;
-    bool hovered = enabled && doc->hover == i;
+    bool hovered = enabled && doc->hover == node;
     int border = _extent(node->header.border_width);
     if (node->header.background != OGD_COLOR_DEFAULT) {
         bg = _color(node->header.background);
@@ -722,7 +721,7 @@ static void _paint(const _ogd_layout_t *layout, gfx_framebuffer_t *fb, uint32_t 
     case OGD_NODE_BUTTON: {
         gfx_rect_t label = _inset_rect(inner, _decoration(type, OGD_X) / 2, 3);
         if (enabled) {
-            bool pressed = (hovered && doc->pressed == i) || doc->key_pressed == i;
+            bool pressed = (hovered && doc->pressed == node) || doc->key_pressed == node;
             if (hovered || pressed) {
                 bg = _contrast(bg);
                 _fill(fb, _inset_rect(area, border, border), bg);
@@ -745,7 +744,7 @@ static void _paint(const _ogd_layout_t *layout, gfx_framebuffer_t *fb, uint32_t 
         break;
     case OGD_NODE_SLIDER:
     case OGD_NODE_PROGRESS:
-        _draw_range(fb, node, inner, fg, bg, hovered || has_focus || doc->pressed == i);
+        _draw_range(fb, node, inner, fg, bg, hovered || has_focus || doc->pressed == node);
         break;
     case OGD_NODE_SEPARATOR:
         if ((node->header.flags & OGD_NODE_FLAG_VERTICAL) != 0) {
@@ -767,19 +766,23 @@ static void _paint(const _ogd_layout_t *layout, gfx_framebuffer_t *fb, uint32_t 
         _paint(layout, fb, child, focused);
 }
 
+static uint32_t _init_boxes(
+    _ogd_box_t *boxes, _ogd_node_t *node, uint32_t index, const _ogd_box_t *parent)
+{
+    uint32_t end = index + 1u;
+    for (_ogd_node_t *child = node->first_child; child != NULL; child = child->next_sibling)
+        end = _init_boxes(boxes, child, end, &boxes[index]);
+    boxes[index] = (_ogd_box_t){.node = node, .end = end, .parent = parent};
+    return end;
+}
+
 _ogd_box_t *ogd_document_layout(
     mem_arena_t *arena, const ogd_document_t *document, gfx_rect_t viewport, gfx_rect_t bounds)
 {
     _ogd_box_t *boxes = mem_arena_alloc(arena, document->count * sizeof(*boxes));
     if (boxes == NULL)
         return NULL;
-    for (uint32_t i = document->count; i-- != 0;) {
-        const _ogd_node_t *node = document->nodes + i;
-        uint32_t end = i + 1u;
-        for (uint32_t count = 0; count < node->header.child_count; count++)
-            end = boxes[end].end;
-        boxes[i] = (_ogd_box_t){.end = end};
-    }
+    _init_boxes(boxes, document->root, 0, NULL);
     _ogd_layout_t layout = {document, boxes};
     for (_ogd_axis_t axis = OGD_X; axis <= OGD_Y; axis++) {
         int available = _extent(axis == OGD_X ? viewport.width : viewport.height);

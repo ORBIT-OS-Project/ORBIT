@@ -23,7 +23,6 @@
 
 #define OGD_MAX_NODES 1024u
 #define OGD_MAX_STRING_BYTES 4096u
-#define OGD_NO_NODE UINT32_MAX
 #define OGD_EVENT_CAPACITY 32u
 
 typedef struct _ogd_document ogd_document_t;
@@ -34,28 +33,29 @@ typedef struct
     uint32_t count;
 } _ogd_events_t;
 
-typedef struct
+typedef struct _ogd_node
 {
     ogd_node_t header;
-    uint32_t depth;
     uint32_t data_size;
     uint8_t *payload;
     int scroll[2];
+    struct _ogd_node *parent, *first_child, *next_sibling;
 } _ogd_node_t;
 
 struct _ogd_document
 {
     uint32_t count;
-    uint32_t focus, hover, pressed, key_pressed;
+    _ogd_node_t *root, *focus, *hover, *pressed, *key_pressed;
     uint32_t caret, anchor, activation_key;
     int pointer_x, pointer_y;
-    _ogd_node_t nodes[];
 };
 
 typedef enum { OGD_X, OGD_Y } _ogd_axis_t;
 
-typedef struct
+typedef struct _ogd_box
 {
+    _ogd_node_t *node;
+    const struct _ogd_box *parent;
     uint32_t end;
     int preferred, wrap_width;
     int size[2], position[2], scroll_max[2];
@@ -180,6 +180,7 @@ static inline uint32_t ogd_padded_size(uint32_t size)
 
 core_status_t ogd_document_control(
     mem_freelist_t *heap,
+    mem_pool_t *nodes,
     core_rsrc_job_t *job,
     ogd_document_t **document,
     _ogd_events_t *events,
@@ -189,13 +190,13 @@ core_status_t ogd_document_control(
     uint32_t max_bytes,
     void **out_bytes,
     uint32_t *out_size);
-uint32_t ogd_parent(const ogd_document_t *doc, uint32_t index);
-bool ogd_focusable(const ogd_document_t *doc, uint32_t index);
-bool ogd_set_focus(ogd_document_t *doc, uint32_t index);
+bool ogd_focusable(const _ogd_node_t *node);
+bool ogd_set_focus(ogd_document_t *doc, _ogd_node_t *node);
 void ogd_reset_pointer(ogd_document_t *doc);
 _ogd_box_t *ogd_document_layout(
     mem_arena_t *arena, const ogd_document_t *doc, gfx_rect_t viewport, gfx_rect_t bounds);
-uint32_t ogd_text_pointer(const ogd_document_t *doc, uint32_t index, gfx_rect_t area, int x, int y);
+uint32_t ogd_text_pointer(
+    const ogd_document_t *doc, const _ogd_node_t *node, gfx_rect_t area, int x, int y);
 uint32_t ogd_text_navigation(const ogd_document_t *doc, gfx_rect_t inner, uint32_t key);
 bool ogd_document_pointer(
     mem_arena_t *scratch,

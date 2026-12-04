@@ -220,6 +220,8 @@ TEST("OGD shrinks row children proportionally and clips scrollable overflow")
     _ogd_events_t events = {0};
     mem_freelist_t heap;
     mem_freelist_init(&heap, _root());
+    mem_pool_t nodes;
+    mem_pool_init(&nodes, _root(), sizeof(_ogd_node_t));
     gfx_rect_t viewport = {4, 3, 36, 30};
     uint8_t request[512];
     uint32_t size = 0;
@@ -291,7 +293,7 @@ TEST("OGD shrinks row children proportionally and clips scrollable overflow")
             .height = {OGD_SEMANTIC_SIZE_FIXED, 8, 0}});
     assert(
         ogd_document_control(
-            &heap, NULL, &document, &events, GUI_SURFACE_OP_ATTACH, request, size, 0, NULL, NULL)
+            &heap, &nodes, NULL, &document, &events, GUI_SURFACE_OP_ATTACH, request, size, 0, NULL, NULL)
         == CORE_OK);
 
     _ogd_box_t *boxes = ogd_document_layout(_scratch(), document, viewport, viewport);
@@ -302,6 +304,7 @@ TEST("OGD shrinks row children proportionally and clips scrollable overflow")
     assert(boxes[3].clip.width == 0 && boxes[3].clip.height == 0);
     assert(boxes[6].area.width == 24 && boxes[5].scroll_max[OGD_X] == 12);
     assert(boxes[6].clip.x == boxes[5].inner.x && boxes[6].clip.width == boxes[5].inner.width);
+    mem_pool_deinit(&nodes);
     mem_freelist_deinit(&heap);
 }
 
@@ -311,6 +314,8 @@ TEST("OGD reflows wrapped text when its resolved width changes")
     _ogd_events_t events = {0};
     mem_freelist_t heap;
     mem_freelist_init(&heap, _root());
+    mem_pool_t nodes;
+    mem_pool_init(&nodes, _root(), sizeof(_ogd_node_t));
     const char label[] = "WW WW WW";
     const int word_width = gfx_text_width("WW");
     gfx_rect_t viewport = {0, 0, gfx_text_width(label), 100};
@@ -347,7 +352,7 @@ TEST("OGD reflows wrapped text when its resolved width changes")
     size += sizeof(label) - 1;
     assert(
         ogd_document_control(
-            &heap, NULL, &document, &events, GUI_SURFACE_OP_ATTACH, request, size, 0, NULL, NULL)
+            &heap, &nodes, NULL, &document, &events, GUI_SURFACE_OP_ATTACH, request, size, 0, NULL, NULL)
         == CORE_OK);
 
     char title[8];
@@ -368,13 +373,14 @@ TEST("OGD reflows wrapped text when its resolved width changes")
             .type = OGD_NODE_TEXT, .id = 10, .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100, 0}});
     assert(
         ogd_document_control(
-            &heap, NULL, &document, &events, GUI_SURFACE_OP_UPDATE, request, size, 0, NULL, NULL)
+            &heap, &nodes, NULL, &document, &events, GUI_SURFACE_OP_UPDATE, request, size, 0, NULL, NULL)
         == CORE_OK);
 
     boxes = ogd_document_layout(_scratch(), document, viewport, viewport);
     assert(boxes != NULL && boxes[1].area.width == viewport.width);
     assert(boxes[1].area.height > 0 && boxes[1].area.height < wrapped_height);
     assert(boxes[0].area.height == boxes[1].area.height);
+    mem_pool_deinit(&nodes);
     mem_freelist_deinit(&heap);
 }
 

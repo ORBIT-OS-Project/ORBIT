@@ -125,22 +125,37 @@ static core_status_t _type_data_size(
     return CORE_OK;
 }
 
-static uint32_t _find(const ogd_document_t *document, uint32_t id)
+static _ogd_node_t *_find(_ogd_node_t *root, const _ogd_node_t *excluded, uint32_t id)
 {
-    uint32_t index;
-    if (document == NULL)
-        return OGD_NO_NODE;
-    for (index = 0; index < document->count; index++)
-        if (id == OGD_ANONYMOUS || document->nodes[index].header.id == id)
-            return index;
-    return OGD_NO_NODE;
+    if (root == NULL || root == excluded)
+        return NULL;
+    if (id == OGD_ANONYMOUS || root->header.id == id)
+        return root;
+    for (_ogd_node_t *child = root->first_child; child != NULL; child = child->next_sibling) {
+        _ogd_node_t *found = _find(child, excluded, id);
+        if (found != NULL)
+            return found;
+    }
+    return NULL;
 }
 
-static void _free_payloads(mem_freelist_t *heap, _ogd_node_t *nodes, uint32_t count)
+static uint32_t _subtree_count(const _ogd_node_t *root)
 {
-    uint32_t index;
-    for (index = 0; index < count; index++)
-        mem_freelist_free(heap, nodes[index].payload);
+    uint32_t count = 1;
+    for (const _ogd_node_t *child = root->first_child; child != NULL; child = child->next_sibling)
+        count += _subtree_count(child);
+    return count;
+}
+
+static void _free_subtree(mem_freelist_t *heap, mem_pool_t *nodes, _ogd_node_t *root)
+{
+    for (_ogd_node_t *child = root->first_child; child != NULL;) {
+        _ogd_node_t *next = child->next_sibling;
+        _free_subtree(heap, nodes, child);
+        child = next;
+    }
+    mem_freelist_free(heap, root->payload);
+    mem_pool_free(nodes, root);
 }
 
 static core_status_t _read_tree(_ogd_reader_t *reader, const uint8_t *bytes, uint32_t size)
@@ -221,161 +236,132 @@ static core_status_t _copy_payload(
     return CORE_OK;
 }
 
-static core_status_t _parse_subtree(
-    mem_freelist_t *heap,
-    const uint8_t *bytes,
-    uint32_t size,
-    const ogd_document_t *doc,
-    uint32_t first,
-    uint32_t end,
-    uint32_t root_depth,
-    _ogd_node_t **out_nodes,
-    uint32_t *out_count)
+typedef struct
 {
+    mem_freelist_t *heap;
+    mem_pool_t *nodes;
     _ogd_reader_t reader;
-    _ogd_node_t *nodes;
-    uint32_t pending[OGD_MAX_DEPTH + 1u] = {1};
-    uint32_t parsed = 0, level = 0, count;
-    uint32_t old_count = doc == NULL ? 0 : doc->count;
-    core_status_t status = _read_tree(&reader, bytes, size);
+    _ogd_node_t *existing, *root;
+    const _ogd_node_t *excluded;
+} _ogd_parser_t;
+
+static core_status_t _parse_node(
+    _ogd_parser_t *parser, _ogd_node_t **link, _ogd_node_t *parent, uint32_t depth)
+{
+    if (parser->reader.nodes_left == 0)
+        return CORE_ERROR_INVALID_ARGUMENT;
+    if (depth >= OGD_MAX_DEPTH)
+        return CORE_ERROR_OUT_OF_RANGE;
+
+    _ogd_record_t record;
+    core_status_t status = _read_node(&parser->reader, &record);
     if (status != CORE_OK)
         return status;
-    count = reader.nodes_left;
-    if (count > OGD_MAX_NODES - (old_count - (end - first)))
-        return CORE_ERROR_OUT_OF_RANGE;
-    nodes = mem_freelist_alloc(heap, count * sizeof(*nodes));
-    if (nodes == NULL)
+    uint32_t id = record.header.id;
+    if (id != OGD_ANONYMOUS
+        && (_find(parser->existing, parser->excluded, id) != NULL
+            || _find(parser->root, NULL, id) != NULL))
+        return CORE_ERROR_ALREADY_EXISTS;
+
+    _ogd_node_t *node = mem_pool_alloc(parser->nodes);
+    if (node == NULL)
         return CORE_ERROR_NO_MEMORY;
-    while (parsed < count) {
-        _ogd_record_t record;
-        while (level != 0 && pending[level] == 0)
-            level--;
-        if (pending[level] == 0) {
-            status = CORE_ERROR_INVALID_ARGUMENT;
-            break;
-        }
-        if (root_depth + level >= OGD_MAX_DEPTH) {
-            status = CORE_ERROR_OUT_OF_RANGE;
-            break;
-        }
-        status = _read_node(&reader, &record);
-        if (status != CORE_OK)
-            break;
-        if (record.header.id != OGD_ANONYMOUS) {
-            uint32_t existing = _find(doc, record.header.id);
-            uint32_t index = 0;
-            while (index < parsed && nodes[index].header.id != record.header.id)
-                index++;
-            if (index < parsed
-                || (existing != OGD_NO_NODE && (existing < first || existing >= end))) {
-                status = CORE_ERROR_ALREADY_EXISTS;
-                break;
-            }
-        }
-        nodes[parsed] = (_ogd_node_t){
-            .header = record.header,
-            .depth = root_depth + level,
-            .data_size = record.data_size,
-        };
-        status = _copy_payload(
-            heap,
-            record.data,
-            record.data_size,
-            record.data + record.data_size,
-            record.header.label_size,
-            &nodes[parsed].payload);
-        if (status != CORE_OK)
-            break;
-        parsed++;
-        pending[level]--;
-        if (record.header.child_count != 0)
-            pending[++level] = record.header.child_count;
-    }
-    while (level != 0 && pending[level] == 0)
-        level--;
-    if (status == CORE_OK && (pending[level] != 0 || reader.size != 0))
-        status = CORE_ERROR_INVALID_ARGUMENT;
-    if (status != CORE_OK) {
-        _free_payloads(heap, nodes, parsed);
-        mem_freelist_free(heap, nodes);
+    node->header = record.header;
+    node->data_size = record.data_size;
+    node->parent = parent;
+    *link = node;
+    status = _copy_payload(
+        parser->heap,
+        record.data,
+        record.data_size,
+        record.data + record.data_size,
+        record.header.label_size,
+        &node->payload);
+    if (status != CORE_OK)
         return status;
+
+    _ogd_node_t **child = &node->first_child;
+    for (uint32_t i = 0; i < node->header.child_count; ++i) {
+        status = _parse_node(parser, child, node, depth + 1u);
+        if (status != CORE_OK)
+            return status;
+        child = &(*child)->next_sibling;
     }
-    *out_nodes = nodes;
-    *out_count = count;
     return CORE_OK;
 }
 
-uint32_t ogd_parent(const ogd_document_t *doc, uint32_t index)
+static bool _enabled(const _ogd_node_t *node)
 {
-    uint32_t depth = doc->nodes[index].depth;
-    if (depth == 0)
-        return OGD_NO_NODE;
-    while (doc->nodes[--index].depth >= depth)
-        ;
-    return index;
-}
-
-static bool _enabled(const ogd_document_t *doc, uint32_t index)
-{
-    for (; index != OGD_NO_NODE; index = ogd_parent(doc, index))
-        if ((doc->nodes[index].header.flags & (OGD_NODE_FLAG_HIDDEN | OGD_NODE_FLAG_DISABLED)) != 0)
+    for (; node != NULL; node = node->parent)
+        if ((node->header.flags & (OGD_NODE_FLAG_HIDDEN | OGD_NODE_FLAG_DISABLED)) != 0)
             return false;
     return true;
 }
 
-bool ogd_focusable(const ogd_document_t *doc, uint32_t index)
+bool ogd_focusable(const _ogd_node_t *node)
 {
-    switch (doc->nodes[index].header.type) {
+    switch (node->header.type) {
     case OGD_NODE_BUTTON:
     case OGD_NODE_CHECKBOX:
     case OGD_NODE_TEXT_INPUT:
     case OGD_NODE_SLIDER:
-        break;
+        return _enabled(node);
     default:
         return false;
     }
-    return _enabled(doc, index);
 }
 
-bool ogd_set_focus(ogd_document_t *doc, uint32_t index)
+bool ogd_set_focus(ogd_document_t *doc, _ogd_node_t *node)
 {
-    if (doc->focus == index)
+    if (doc->focus == node)
         return false;
-    doc->focus = index;
-    if (doc->pressed != index)
-        doc->pressed = OGD_NO_NODE;
-    doc->key_pressed = OGD_NO_NODE;
-    doc->caret = index != OGD_NO_NODE && doc->nodes[index].header.type == OGD_NODE_TEXT_INPUT
-                     ? ogd_word(doc->nodes[index].payload)
-                     : 0;
+    doc->focus = node;
+    if (doc->pressed != node)
+        doc->pressed = NULL;
+    doc->key_pressed = NULL;
+    doc->caret = node != NULL && node->header.type == OGD_NODE_TEXT_INPUT ? ogd_word(node->payload)
+                                                                          : 0;
     doc->anchor = doc->caret;
     return true;
 }
 
 void ogd_reset_pointer(ogd_document_t *doc)
 {
-    doc->hover = OGD_NO_NODE;
-    doc->pressed = OGD_NO_NODE;
-    doc->key_pressed = OGD_NO_NODE;
+    doc->hover = NULL;
+    doc->pressed = NULL;
+    doc->key_pressed = NULL;
 }
 
-static uint32_t _subtree_end(const ogd_document_t *doc, uint32_t first)
+static bool _contains(const _ogd_node_t *root, const _ogd_node_t *node)
 {
-    uint32_t end = first + 1u, depth = doc->nodes[first].depth;
-    while (end < doc->count && doc->nodes[end].depth > depth)
-        end++;
-    return end;
+    for (; node != NULL; node = node->parent)
+        if (node == root)
+            return true;
+    return false;
 }
 
-static uint32_t _splice_index(uint32_t index, uint32_t first, uint32_t end, uint32_t added)
+static void _forget_subtree(ogd_document_t *doc, _ogd_events_t *events, _ogd_node_t *root)
 {
-    if (index < first || index == OGD_NO_NODE)
-        return index;
-    return index < end ? OGD_NO_NODE : index - (end - first) + added;
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < events->count; ++i) {
+        ogd_event_t event = events->records[i];
+        if (event.id == OGD_ANONYMOUS || _find(root, NULL, event.id) == NULL)
+            events->records[kept++] = event;
+    }
+    events->count = kept;
+    if (_contains(root, doc->focus))
+        ogd_set_focus(doc, NULL);
+    if (_contains(root, doc->hover))
+        doc->hover = NULL;
+    if (_contains(root, doc->pressed))
+        doc->pressed = NULL;
+    if (_contains(root, doc->key_pressed))
+        doc->key_pressed = NULL;
 }
 
 static core_status_t _splice(
     mem_freelist_t *heap,
+    mem_pool_t *nodes,
     ogd_document_t **document,
     _ogd_events_t *events,
     uint32_t op,
@@ -385,90 +371,81 @@ static core_status_t _splice(
     uint32_t size)
 {
     ogd_document_t *doc = *document;
-    _ogd_node_t *added = NULL;
-    uint32_t target = _find(doc, id), parent = OGD_NO_NODE;
-    uint32_t first = 0, end = 0, depth = 0, added_count = 0, count;
-    uint32_t old_count = doc == NULL ? 0 : doc->count;
-    if (target == OGD_NO_NODE && (op != GUI_SURFACE_OP_ATTACH || id != OGD_ANONYMOUS))
+    _ogd_node_t *root = doc == NULL ? NULL : doc->root;
+    _ogd_node_t *target = _find(root, NULL, id);
+    if (target == NULL && (op != GUI_SURFACE_OP_ATTACH || id != OGD_ANONYMOUS))
         return CORE_ERROR_NOT_FOUND;
-    if (op == GUI_SURFACE_OP_ATTACH) {
-        uint32_t children = target == OGD_NO_NODE ? 0 : doc->nodes[target].header.child_count;
+
+    bool attach = op == GUI_SURFACE_OP_ATTACH;
+    _ogd_node_t *removed = attach ? NULL : target;
+    _ogd_node_t *parent = attach ? target : target->parent;
+    _ogd_node_t **link = parent == NULL ? &root : &parent->first_child;
+    uint32_t count = doc == NULL ? 0 : doc->count;
+    if (attach) {
+        uint32_t children = parent == NULL ? 0 : parent->header.child_count;
         if (index == OGD_APPEND)
             index = children;
-        if (index > children)
+        if (index > children
+            || (parent != NULL && children == _types[parent->header.type].child_limit))
             return CORE_ERROR_INVALID_ARGUMENT;
-        if (target != OGD_NO_NODE) {
-            if (children == _types[doc->nodes[target].header.type].child_limit)
-                return CORE_ERROR_INVALID_ARGUMENT;
-            parent = target;
-            depth = doc->nodes[parent].depth + 1u;
-            first = parent + 1u;
-            while (index-- != 0)
-                first = _subtree_end(doc, first);
-            end = first;
-        }
+        for (uint32_t i = 0; i < index; ++i)
+            link = &(*link)->next_sibling;
     } else {
-        depth = doc->nodes[target].depth;
-        parent = ogd_parent(doc, target);
-        first = target;
-        end = _subtree_end(doc, first);
+        count -= _subtree_count(removed);
+        while (*link != removed)
+            link = &(*link)->next_sibling;
     }
+
+    _ogd_node_t *added = NULL;
     if (op != GUI_SURFACE_OP_DETACH) {
-        core_status_t status
-            = _parse_subtree(heap, bytes, size, doc, first, end, depth, &added, &added_count);
+        _ogd_parser_t parser = {.heap = heap, .nodes = nodes, .existing = root, .excluded = removed};
+        core_status_t status = _read_tree(&parser.reader, bytes, size);
         if (status != CORE_OK)
             return status;
+        if (parser.reader.nodes_left > OGD_MAX_NODES - count)
+            return CORE_ERROR_OUT_OF_RANGE;
+        count += parser.reader.nodes_left;
+
+        uint32_t depth = 0;
+        for (const _ogd_node_t *ancestor = parent; ancestor != NULL; ancestor = ancestor->parent)
+            ++depth;
+        status = _parse_node(&parser, &parser.root, parent, depth);
+        added = parser.root;
+        if (status == CORE_OK && (parser.reader.nodes_left != 0 || parser.reader.size != 0))
+            status = CORE_ERROR_INVALID_ARGUMENT;
+        if (status != CORE_OK) {
+            if (added != NULL)
+                _free_subtree(heap, nodes, added);
+            return status;
+        }
     }
-    count = old_count - (end - first) + added_count;
-    if (count > old_count) {
-        ogd_document_t *grown
-            = mem_freelist_resize(heap, doc, sizeof(*doc) + count * sizeof(*added));
-        if (grown == NULL) {
-            _free_payloads(heap, added, added_count);
-            mem_freelist_free(heap, added);
+
+    if (doc == NULL) {
+        doc = mem_freelist_alloc(heap, sizeof(*doc));
+        if (doc == NULL) {
+            _free_subtree(heap, nodes, added);
             return CORE_ERROR_NO_MEMORY;
         }
-        doc = grown;
-        if (old_count == 0) {
-            *doc = (ogd_document_t){.focus = OGD_NO_NODE};
-            ogd_reset_pointer(doc);
-        }
+        *doc = (ogd_document_t){0};
         *document = doc;
     }
-    if (first < end) {
-        uint32_t kept = 0;
-        for (uint32_t i = 0; i < events->count; ++i) {
-            ogd_event_t event = events->records[i];
-            uint32_t index = event.id == OGD_ANONYMOUS ? OGD_NO_NODE : _find(doc, event.id);
-            if (index < first || index >= end)
-                events->records[kept++] = event;
-        }
-        events->count = kept;
+
+    _ogd_node_t *next = removed != NULL ? removed->next_sibling : *link;
+    if (added != NULL)
+        added->next_sibling = next;
+    *link = added != NULL ? added : next;
+    if (removed != NULL) {
+        _forget_subtree(doc, events, removed);
+        _free_subtree(heap, nodes, removed);
     }
-    _free_payloads(heap, doc->nodes + first, end - first);
-    if (count == 0) {
+    if (parent != NULL)
+        parent->header.child_count += attach - (op == GUI_SURFACE_OP_DETACH);
+    doc->root = root;
+    doc->count = count;
+    if (root == NULL) {
         mem_freelist_free(heap, doc);
         *document = NULL;
-        return CORE_OK;
     }
-    memmove(doc->nodes + first + added_count, doc->nodes + end, (old_count - end) * sizeof(*added));
-    if (added != NULL) {
-        memcpy(doc->nodes + first, added, added_count * sizeof(*added));
-        mem_freelist_free(heap, added);
-    }
-    if (parent != OGD_NO_NODE)
-        doc->nodes[parent].header.child_count = doc->nodes[parent].header.child_count
-                                                - (op == GUI_SURFACE_OP_DETACH)
-                                                + (op == GUI_SURFACE_OP_ATTACH);
-    uint32_t focus = _splice_index(doc->focus, first, end, added_count);
-    if (focus == OGD_NO_NODE)
-        ogd_set_focus(doc, OGD_NO_NODE);
-    else
-        doc->focus = focus;
-    doc->hover = _splice_index(doc->hover, first, end, added_count);
-    doc->pressed = _splice_index(doc->pressed, first, end, added_count);
-    doc->key_pressed = _splice_index(doc->key_pressed, first, end, added_count);
-    doc->count = count;
     return CORE_OK;
 }
 
@@ -484,7 +461,6 @@ static core_status_t _update(
     const ogd_node_t *new_header = &record.header;
     _ogd_node_t *node;
     ogd_node_t *header;
-    uint32_t index;
     core_status_t status = _read_tree(&reader, bytes, size);
     if (status != CORE_OK)
         return status;
@@ -495,10 +471,9 @@ static core_status_t _update(
         return status;
     if (reader.size != 0 || fields == 0 || (fields & ~OGD_UPDATE_MASK) != 0)
         return CORE_ERROR_INVALID_ARGUMENT;
-    index = _find(document, new_header->id);
-    if (index == OGD_NO_NODE)
+    node = _find(document == NULL ? NULL : document->root, NULL, new_header->id);
+    if (node == NULL)
         return CORE_ERROR_NOT_FOUND;
-    node = &document->nodes[index];
     header = &node->header;
     if (header->type != new_header->type)
         return CORE_ERROR_INVALID_ARGUMENT;
@@ -535,13 +510,13 @@ static core_status_t _update(
         header->background = new_header->background;
     if ((fields & OGD_UPDATE_BORDER_WIDTH) != 0)
         header->border_width = new_header->border_width;
-    if (document->focus != OGD_NO_NODE && !ogd_focusable(document, document->focus))
-        ogd_set_focus(document, OGD_NO_NODE);
-    if (document->focus == index && header->type == OGD_NODE_TEXT_INPUT
+    if (document->focus != NULL && !ogd_focusable(document->focus))
+        ogd_set_focus(document, NULL);
+    if (document->focus == node && header->type == OGD_NODE_TEXT_INPUT
         && (fields & OGD_UPDATE_DATA) != 0)
         document->anchor = document->caret = ogd_word(node->payload);
-    if (!_enabled(document, document->pressed))
-        document->pressed = OGD_NO_NODE;
+    if (!_enabled(document->pressed))
+        document->pressed = NULL;
     return CORE_OK;
 }
 
@@ -574,6 +549,7 @@ static core_status_t _get_value(
 
 core_status_t ogd_document_control(
     mem_freelist_t *heap,
+    mem_pool_t *nodes,
     core_rsrc_job_t *job,
     ogd_document_t **document,
     _ogd_events_t *events,
@@ -584,7 +560,7 @@ core_status_t ogd_document_control(
     void **out_bytes,
     uint32_t *out_size)
 {
-    uint32_t argument, index, prefix = op == GUI_SURFACE_OP_ATTACH ? 8u : 4u;
+    uint32_t argument, prefix = op == GUI_SURFACE_OP_ATTACH ? 8u : 4u;
     if (input_size < prefix)
         return CORE_ERROR_INVALID_ARGUMENT;
     argument = ogd_word(input);
@@ -592,6 +568,7 @@ core_status_t ogd_document_control(
     case GUI_SURFACE_OP_ATTACH:
         return _splice(
             heap,
+            nodes,
             document,
             events,
             op,
@@ -600,25 +577,26 @@ core_status_t ogd_document_control(
             input + prefix,
             input_size - prefix);
     case GUI_SURFACE_OP_REPLACE:
-        return _splice(heap, document, events, op, argument, 0, input + prefix, input_size - prefix);
+        return _splice(
+            heap, nodes, document, events, op, argument, 0, input + prefix, input_size - prefix);
     case GUI_SURFACE_OP_UPDATE:
         return _update(heap, *document, argument, input + prefix, input_size - prefix);
     }
     if (input_size != prefix)
         return CORE_ERROR_INVALID_ARGUMENT;
     if (op == GUI_SURFACE_OP_DETACH)
-        return _splice(heap, document, events, op, argument, 0, NULL, 0);
-    index = _find(*document, argument);
-    if (index == OGD_NO_NODE)
+        return _splice(heap, nodes, document, events, op, argument, 0, NULL, 0);
+    _ogd_node_t *node = _find(*document == NULL ? NULL : (*document)->root, NULL, argument);
+    if (node == NULL)
         return CORE_ERROR_NOT_FOUND;
     switch (op) {
     case GUI_SURFACE_OP_SET_FOCUS:
-        if (!ogd_focusable(*document, index))
+        if (!ogd_focusable(node))
             return CORE_ERROR_INVALID_ARGUMENT;
-        ogd_set_focus(*document, index);
+        ogd_set_focus(*document, node);
         return CORE_OK;
     case GUI_SURFACE_OP_GET_VALUE:
-        return _get_value(job, &(*document)->nodes[index], max_bytes, out_bytes, out_size);
+        return _get_value(job, node, max_bytes, out_bytes, out_size);
     default:
         return CORE_ERROR_NOT_SUPPORTED;
     }

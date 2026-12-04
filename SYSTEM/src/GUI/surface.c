@@ -29,6 +29,7 @@ typedef struct _surface
     gui_surface_info_t info;
     _surface_store_t *store;
     mem_freelist_t heap;
+    mem_pool_t nodes;
     ogd_document_t *document;
     _ogd_events_t events;
     vm_task_t *creator;
@@ -80,6 +81,7 @@ static void _destroy_surface(_surface_store_t *store, _surface_t **link)
     _touch(store);
     if (surface->reader != NULL)
         core_rsrc_job_wake(surface->reader);
+    mem_pool_deinit(&surface->nodes);
     mem_freelist_deinit(&surface->heap);
     surface->document = NULL;
     while ((holder = surface->holders) != NULL) {
@@ -221,6 +223,7 @@ static core_status_t _create(
         .next = store->surfaces,
     };
     mem_freelist_init(&surface->heap, store->allocator);
+    mem_pool_init(&surface->nodes, store->allocator, sizeof(_ogd_node_t));
     store->surfaces = surface;
     *out_surface = surface;
     return CORE_OK;
@@ -280,8 +283,7 @@ static void _queue_event(_surface_t *surface, ogd_event_t event)
 
 static uint32_t _focus_id(const ogd_document_t *doc)
 {
-    return doc == NULL || doc->focus == OGD_NO_NODE ? OGD_ANONYMOUS
-                                                    : doc->nodes[doc->focus].header.id;
+    return doc == NULL || doc->focus == NULL ? OGD_ANONYMOUS : doc->focus->header.id;
 }
 
 static void _commit(
@@ -381,6 +383,7 @@ static core_status_t _control(
         uint32_t focus = _focus_id(surface->document);
         status = ogd_document_control(
             &surface->heap,
+            &surface->nodes,
             job,
             &surface->document,
             &surface->events,
@@ -629,6 +632,7 @@ bool gui_surface_create_native(
     if (status == CORE_OK) {
         status = ogd_document_control(
             &surface->heap,
+            &surface->nodes,
             NULL,
             &surface->document,
             &surface->events,
@@ -716,15 +720,15 @@ bool gui_surface_draw(
         return true;
     bool drawn = true;
     ogd_document_t *doc = surface->document;
-    if (doc != NULL && (doc->nodes->header.flags & OGD_NODE_FLAG_HIDDEN) == 0 && viewport.width > 0
+    if (doc != NULL && (doc->root->header.flags & OGD_NODE_FLAG_HIDDEN) == 0 && viewport.width > 0
         && viewport.height > 0) {
         mem_arena_temp_t temp = mem_arena_temp_begin(&store->scratch);
         _ogd_box_t *boxes = ogd_document_layout(
             &store->scratch, doc, _layout_viewport(surface, viewport), viewport);
         drawn = boxes != NULL;
         if (drawn) {
-            scroll[OGD_X] = _root_scroll(doc->nodes, boxes, OGD_X);
-            scroll[OGD_Y] = _root_scroll(doc->nodes, boxes, OGD_Y);
+            scroll[OGD_X] = _root_scroll(doc->root, boxes, OGD_X);
+            scroll[OGD_Y] = _root_scroll(doc->root, boxes, OGD_Y);
             ogd_document_paint(doc, boxes, fb, (surface->info.flags & GUI_SURFACE_FOCUSED) != 0);
         }
         mem_arena_temp_end(temp);
@@ -747,10 +751,10 @@ _ogd_scroll_t gui_surface_scroll(
         _ogd_box_t *boxes = ogd_document_layout(
             &store->scratch, doc, _layout_viewport(surface, viewport), viewport);
         if (boxes != NULL) {
-            info = _root_scroll(doc->nodes, boxes, axis);
+            info = _root_scroll(doc->root, boxes, axis);
             int target = offset < info.limit ? offset : info.limit;
             if (target >= 0 && info.limit > 0) {
-                doc->nodes[0].scroll[axis] = target;
+                doc->root->scroll[axis] = target;
                 if (target != info.offset)
                     surface->revision = _touch(store);
                 info.offset = target;
