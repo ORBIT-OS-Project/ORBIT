@@ -35,19 +35,91 @@ static vm_emit_block_t *_new_code(vm_emitter_t *app, vm_emit_block_type_t type)
     return block;
 }
 
-vm_emit_block_t *new_vm_constant(vm_emitter_t *app, const void *data, size_t size)
+static vm_emit_block_t *_new_constant(
+    vm_emitter_t *app, const void *data, size_t size, bool has_variant)
 {
-    vm_emit_block_t *constant = mem_arena_alloc(&app->arena, sizeof(*constant) + size);
+    vm_emit_block_t *constant;
+    size_t variant_size = 0;
+
+    if (size > VM_STACK_BASE - VM_CONST_BASE || (size != 0u && data == NULL))
+        return NULL;
+    if (has_variant) {
+        variant_size = 2u * sizeof(uint32_t) + MEM_ALIGN_TO(size, sizeof(uint32_t));
+        if (variant_size > VM_STACK_BASE - VM_CONST_BASE - app->constant_variants_size)
+            return NULL;
+    }
+
+    constant = mem_arena_alloc(&app->arena, sizeof(*constant) + size + (has_variant ? size : 0u));
     if (constant == NULL)
         return NULL;
     constant->type = VM_EMIT_CONSTANT;
-    constant->data.constant.data = (char *) constant + sizeof(*constant);
+    constant->data.constant.data = constant + 1;
     constant->data.constant.size = size;
+    constant->data.constant.big_endian_data = has_variant ? (uint8_t *) (constant + 1) + size
+                                                          : NULL;
     constant->location = VM_EMIT_UNLOCATED;
     constant->next = NULL;
-    if (size != 0)
+    if (size != 0u)
         memcpy(constant->data.constant.data, data, size);
+    app->constant_variants_size += (uint32_t) variant_size;
     _link_app(app, constant);
+    return constant;
+}
+
+vm_emit_block_t *new_vm_constant(vm_emitter_t *app, const void *data, size_t size)
+{
+    return _new_constant(app, data, size, false);
+}
+
+vm_emit_block_t *new_vm_endian_constant(
+    vm_emitter_t *app, const void *little_endian_data, const void *big_endian_data, size_t size)
+{
+    vm_emit_block_t *constant;
+    if (size == 0u)
+        return new_vm_constant(app, little_endian_data, 0u);
+    if (big_endian_data == NULL)
+        return NULL;
+    constant = _new_constant(app, little_endian_data, size, true);
+    if (constant != NULL)
+        memcpy(constant->data.constant.big_endian_data, big_endian_data, size);
+    return constant;
+}
+
+vm_emit_block_t *new_vm_typed_constant(
+    vm_emitter_t *app,
+    const void *data,
+    size_t size,
+    const vm_const_field_t *fields,
+    uint32_t field_count)
+{
+    uint32_t i, byte, previous_end = 0;
+    vm_emit_block_t *constant;
+    uint8_t *variant;
+    const uint8_t *little_endian_data = data;
+
+    if (field_count == 0u)
+        return new_vm_constant(app, data, size);
+    if (fields == NULL || size > VM_STACK_BASE - VM_CONST_BASE || field_count > size / 4u)
+        return NULL;
+    for (i = 0; i < field_count; i++) {
+        vm_const_field_t field = fields[i];
+        if ((field.width != 4u && field.width != 8u) || field.offset < previous_end
+            || field.offset > size || field.width > size - field.offset)
+            return NULL;
+        previous_end = field.offset + field.width;
+    }
+
+    constant = _new_constant(app, data, size, true);
+    if (constant == NULL)
+        return NULL;
+    variant = constant->data.constant.big_endian_data;
+    memcpy(variant, data, size);
+    for (i = 0; i < field_count; i++) {
+        vm_const_field_t field = fields[i];
+        for (byte = 0; byte < field.width; byte++)
+            variant[field.offset + byte]
+                = little_endian_data[field.offset + field.width - byte - 1u];
+    }
     return constant;
 }
 
@@ -176,19 +248,46 @@ static void _push_slice(
     memcpy(buffer + start + from - base, (const uint8_t *) data + from, to - from);
 }
 
+static void _push_words(
+    uint8_t *buffer, size_t base, size_t capacity, size_t *cursor, const void *data, size_t size)
+{
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    const uint8_t *bytes = data;
+    size_t i;
+    uint32_t word;
+    for (i = 0; i < size; i += sizeof(word)) {
+        memcpy(&word, bytes + i, sizeof(word));
+        word = __builtin_bswap32(word);
+        _push_slice(buffer, base, capacity, cursor, &word, sizeof(word));
+    }
+#else
+    _push_slice(buffer, base, capacity, cursor, data, size);
+#endif
+}
+
 static size_t _layout(vm_emitter_t *app, size_t *constants_end)
 {
     vm_emit_block_t *entry, *code;
     size_t cursor = sizeof(vm_header_t);
 
     for (entry = app->header->next; entry != NULL; entry = entry->next) {
+        size_t size;
         if (entry->type != VM_EMIT_CONSTANT)
             continue;
+        size = sizeof(uint32_t) + entry->data.constant.size;
+        if (size > VM_STACK_BASE - VM_CONST_BASE - (cursor - sizeof(vm_header_t)))
+            return 0;
         entry->location = (uint32_t) cursor;
-        cursor += sizeof(uint32_t) + entry->data.constant.size;
+        cursor += size;
     }
     cursor = MEM_ALIGN_TO(cursor, sizeof(uint32_t));
     *constants_end = cursor;
+    if (app->constant_variants_size != 0u) {
+        size_t trailer_size = app->constant_variants_size + sizeof(uint32_t);
+        if (trailer_size > VM_STACK_BASE - VM_CONST_BASE - (cursor - sizeof(vm_header_t)))
+            return 0;
+        cursor += trailer_size;
+    }
     for (entry = app->header->next; entry != NULL; entry = entry->next) {
         if (entry->type != VM_EMIT_FUNCTION)
             continue;
@@ -239,6 +338,8 @@ bool emit_vm_bytecode(vm_emitter_t *app, void *buffer, size_t buf_len, size_t *o
     }
 
     total = _layout(app, &constants_end);
+    if (total == 0)
+        return false;
     meta = &app->header->data.header;
 
     header = (vm_header_t){
@@ -253,19 +354,40 @@ bool emit_vm_bytecode(vm_emitter_t *app, void *buffer, size_t buf_len, size_t *o
         .constants_size = (uint32_t) (constants_end - sizeof(header)),
     };
 
+    if (app->constant_variants_size != 0u) {
+        header.constants_size += app->constant_variants_size + (uint32_t) sizeof(uint32_t);
+        header.constants_size |= VM_CONSTANT_VARIANTS_FLAG;
+    }
+
     offset = app->offset;
     cursor = 0;
-    _push_slice(buffer, offset, buf_len, &cursor, &header, sizeof(header));
+    _push_words(buffer, offset, buf_len, &cursor, &header, sizeof(header));
     for (entry = app->header->next; entry != NULL; entry = entry->next) {
         if (entry->type != VM_EMIT_CONSTANT)
             continue;
         size = (uint32_t) entry->data.constant.size;
-        _push_slice(buffer, offset, buf_len, &cursor, &size, sizeof(size));
+        _push_words(buffer, offset, buf_len, &cursor, &size, sizeof(size));
         if (size != 0)
             _push_slice(buffer, offset, buf_len, &cursor, entry->data.constant.data, size);
     }
     if (cursor < constants_end)
         _push_slice(buffer, offset, buf_len, &cursor, padding, constants_end - cursor);
+    if (app->constant_variants_size != 0u) {
+        for (entry = app->header->next; entry != NULL; entry = entry->next) {
+            size_t pad;
+            if (entry->type != VM_EMIT_CONSTANT || entry->data.constant.big_endian_data == NULL)
+                continue;
+            size = (uint32_t) entry->data.constant.size;
+            words[0] = entry->location - (uint32_t) sizeof(header) + (uint32_t) sizeof(uint32_t);
+            words[1] = size;
+            _push_words(buffer, offset, buf_len, &cursor, words, sizeof(words));
+            _push_slice(buffer, offset, buf_len, &cursor, entry->data.constant.big_endian_data, size);
+            pad = MEM_ALIGN_TO(size, sizeof(uint32_t)) - size;
+            if (pad != 0u)
+                _push_slice(buffer, offset, buf_len, &cursor, padding, pad);
+        }
+        _push_words(buffer, offset, buf_len, &cursor, &app->constant_variants_size, sizeof(uint32_t));
+    }
     for (entry = app->header->next; entry != NULL; entry = entry->next) {
         if (entry->type != VM_EMIT_FUNCTION)
             continue;
@@ -276,16 +398,16 @@ bool emit_vm_bytecode(vm_emitter_t *app, void *buffer, size_t buf_len, size_t *o
             .code_size = entry->data.function.size,
             .return_size = entry->data.function.return_size,
         };
-        _push_slice(buffer, offset, buf_len, &cursor, &func, sizeof(func));
+        _push_words(buffer, offset, buf_len, &cursor, &func, sizeof(func));
         for (code = entry->data.function.head; code != NULL; code = code->next) {
             if (code->type == VM_EMIT_DWORD) {
                 words[0] = (uint32_t) (code->data.dword & 0xffffffffu);
                 words[1] = (uint32_t) ((code->data.dword >> 32) & 0xffffffffu);
-                _push_slice(buffer, offset, buf_len, &cursor, words, sizeof(words));
+                _push_words(buffer, offset, buf_len, &cursor, words, sizeof(words));
             } else {
                 word = code->type == VM_EMIT_WORD ? code->data.word
                                                   : code->data.address.relocated_address;
-                _push_slice(buffer, offset, buf_len, &cursor, &word, sizeof(word));
+                _push_words(buffer, offset, buf_len, &cursor, &word, sizeof(word));
             }
         }
     }

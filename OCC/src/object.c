@@ -1,6 +1,6 @@
 #include "object.h"
 
-enum { OBJECT_MAGIC = 0x4f43434f, OBJECT_VERSION = 3 };
+enum { OBJECT_MAGIC = 0x4f43434f, OBJECT_VERSION = 4 };
 
 typedef struct
 {
@@ -106,9 +106,14 @@ void write_object(object_t *object, FILE *out)
         _write_word(out, data->is_literal);
         _write_word(out, data->init != NULL);
         _write_word(out, data->ref_count);
+        _write_word(out, data->field_count);
         if (data->init)
             _write(out, data->init, data->size);
         _write_refs(out, data->refs, data->ref_count);
+        for (uint32_t i = 0; i < data->field_count; i++) {
+            _write_word(out, data->fields[i].offset);
+            _write_word(out, data->fields[i].width);
+        }
     }
 }
 
@@ -174,7 +179,7 @@ static data_ref_t *_read_refs(object_reader_t *reader, uint32_t count)
     return refs;
 }
 
-static void _read_data(object_reader_t *reader, object_t *object, uint32_t count)
+static void _read_data(object_reader_t *reader, object_t *object, uint32_t count, uint32_t version)
 {
     data_symbol_t **next = &object->data;
     for (uint32_t i = 0; i < count; i++) {
@@ -189,6 +194,8 @@ static void _read_data(object_reader_t *reader, object_t *object, uint32_t count
         data->is_literal = _read_binding(reader);
         bool has_init = _read_binding(reader);
         data->ref_count = _read_word(reader);
+        if (version >= 4u)
+            data->field_count = _read_word(reader);
         if (!data->align || (data->align & (data->align - 1))
             || (data->is_literal
                 && (!data->is_local || !has_init || data->ref_count
@@ -202,7 +209,7 @@ static void _read_data(object_reader_t *reader, object_t *object, uint32_t count
             memcpy(init, bytes, data->size);
             data->init = init;
         }
-        if (data->ref_count && !has_init)
+        if ((data->ref_count || data->field_count) && !has_init)
             _invalid(reader);
         data->refs = _read_refs(reader, data->ref_count);
         for (uint32_t j = 0; j < data->ref_count; j++) {
@@ -210,6 +217,23 @@ static void _read_data(object_reader_t *reader, object_t *object, uint32_t count
             if ((ref->width != 4 && ref->width != 8) || ref->offset > data->size
                 || ref->width > data->size - ref->offset)
                 _invalid(reader);
+        }
+        if (data->field_count != 0u) {
+            if (data->field_count > reader->size / (2u * sizeof(uint32_t)))
+                _invalid(reader);
+            data->fields = calloc(data->field_count, sizeof(*data->fields));
+            if (!data->fields)
+                error("out of memory reading ORBIT object");
+            uint32_t end = 0;
+            for (uint32_t j = 0; j < data->field_count; j++) {
+                uint32_t offset = _read_word(reader);
+                uint32_t width = _read_word(reader);
+                if ((width != 4u && width != 8u) || offset < end || offset > data->size
+                    || width > data->size - offset)
+                    _invalid(reader);
+                data->fields[j] = (vm_const_field_t){offset, width};
+                end = offset + width;
+            }
         }
         *next = data;
         next = &data->next;
@@ -344,7 +368,7 @@ object_t *read_object(const char *data, size_t size, const char *path)
         *next = fn;
         next = &fn->next;
     }
-    _read_data(&reader, object, data_count);
+    _read_data(&reader, object, data_count, version);
     if (reader.size)
         _invalid(&reader);
     return object;

@@ -133,7 +133,10 @@ static void _layout_data(vm_emitter_t *app, data_symbol_t *data, uint64_t pool_s
         } else if (!_has_initial_bytes(data)) {
             continue;
         }
-        data->block = _constant(app, data->init, data->size);
+        data->block
+            = new_vm_typed_constant(app, data->init, data->size, data->fields, data->field_count);
+        if (!data->block)
+            error("cannot emit initializer for ORBIT data: %s", data->name);
         pool_size += sizeof(uint32_t) + data->size;
     }
 }
@@ -203,13 +206,12 @@ static vm_emit_block_t *_startup(
                     VALUE,
                     VALUE);
             }
+            if (ref->width == 8)
+                EMIT(VM_OPCODE_UTOUL, VALUE, VALUE);
             EMIT(
                 VM_OPCODE_MOVIR,
                 0,
                 TEMP,
-                VM_OPCODE_MOVIR,
-                0,
-                SIZE,
                 ref->width == 8 ? VM_OPCODE_OWATL : VM_OPCODE_OWAT,
                 DEST,
                 TEMP,
@@ -353,6 +355,8 @@ void link_objects(object_t *objects, vm_emitter_t *app, const package_metadata_t
             functions_size += sizeof(vm_func_header_t) + block->data.function.size;
     }
     constants_size = (constants_size + 3) & ~(uint64_t) 3;
+    if (app->constant_variants_size != 0u)
+        constants_size += app->constant_variants_size + sizeof(uint32_t);
     if (constants_size > VM_STACK_BASE - VM_CONST_BASE
         || sizeof(vm_header_t) + constants_size + functions_size > UINT32_MAX)
         error("linked ORBIT package is too large");

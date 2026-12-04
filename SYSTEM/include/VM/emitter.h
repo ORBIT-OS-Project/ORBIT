@@ -30,6 +30,7 @@ typedef struct
 {
     void *data;
     size_t size;
+    uint8_t *big_endian_data;
 } vm_emit_constant_t;
 
 typedef struct
@@ -75,6 +76,7 @@ typedef struct
     vm_emit_block_t *header;
     vm_emit_block_t *tail;
 
+    uint32_t constant_variants_size;
     bool is_done;
     size_t offset;
 } vm_emitter_t;
@@ -88,6 +90,16 @@ bool init_vm_emitter(
     uint32_t version_minor);
 
 vm_emit_block_t *new_vm_constant(vm_emitter_t *app, const void *data, size_t size);
+
+vm_emit_block_t *new_vm_endian_constant(
+    vm_emitter_t *app, const void *little_endian_data, const void *big_endian_data, size_t size);
+
+vm_emit_block_t *new_vm_typed_constant(
+    vm_emitter_t *app,
+    const void *data,
+    size_t size,
+    const vm_const_field_t *fields,
+    uint32_t field_count);
 
 vm_emit_block_t *new_vm_function(
     vm_emitter_t *app, const char *name, uint32_t args, uint32_t regs, uint32_t return_size);

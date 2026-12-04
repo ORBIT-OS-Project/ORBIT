@@ -237,19 +237,11 @@ static void _release_task(vm_task_t *task)
 bool vm_init_task_from_memory(
     core_t *core, const uint32_t *program, uint32_t byte_size, vm_task_t *task)
 {
-    const vm_header_t *header;
+    vm_header_t header;
     core_task_record_t *record;
     const void *name;
     uint32_t name_size;
-    if (core == NULL || task == NULL || program == NULL || byte_size % sizeof(uint32_t) != 0u
-        || byte_size < sizeof(vm_header_t))
-        return false;
-    header = (const vm_header_t *) program;
-    if (header->magic != VM_MAGIC || header->constants_size > byte_size - sizeof(*header)
-        || header->constants_size > VM_STACK_BASE - VM_CONST_BASE
-        || header->global_regs > UINT32_MAX / sizeof(uint32_t)
-        || header->stack_size % sizeof(uint32_t) != 0u
-        || header->stack_size > VM_HEAP_BASE - VM_STACK_BASE)
+    if (core == NULL || task == NULL || !vm_read_header(program, byte_size, &header))
         return false;
     memset(task, 0, sizeof(*task));
     task->core = core;
@@ -272,9 +264,13 @@ bool vm_init_task_from_memory(
     record->task = task;
     record->references = 1;
     record->owned = true;
-    memcpy(task->program, program, byte_size);
+    memcpy(task->program, &header, sizeof(header));
+    memcpy(
+        (uint8_t *) task->program + sizeof(header),
+        (const uint8_t *) program + sizeof(header),
+        byte_size - sizeof(header));
     task->program_size = byte_size;
-    if (!vm_verify(task) || !vm_init_memory(task))
+    if (!vm_prepare(task) || !vm_init_memory(task))
         goto fail;
     _package_name(task, &name, &name_size);
     record->arg_entries = mem_arena_alloc(&task->arena, sizeof(*record->arg_entries));

@@ -104,6 +104,47 @@ TEST("Preserve large hexadecimal constants")
     oasm_context_deinit(&context);
 }
 
+TEST("Assemble endian variants at one constant address")
+{
+    oasm_context_t context = oasm_context_init_from_string(
+        ".entry main\n.const value \"LE!\", \"BE?\"\n"
+        ".func main, args=0, regs=2, returns=0\n"
+        "mov value, r0\nmov sizeof value, r1\nexit\n.end\n");
+    vm_emitter_t app;
+    unsigned char bytes[256];
+    size_t written;
+
+    assert(oasm_parse(&context).status == OASM_OK);
+    assert(assembler_build(&context, &app).status == OASM_OK);
+    assert(emit_vm_bytecode(&app, bytes, sizeof(bytes), &written));
+
+    uint32_t pool_size = word_at(bytes, offsetof(vm_header_t, constants_size));
+    assert((pool_size & VM_CONSTANT_FLAGS) == VM_CONSTANT_VARIANTS_FLAG);
+    size_t entry = sizeof(vm_header_t) + (pool_size & ~VM_CONSTANT_FLAGS);
+    size_t variants = entry - 4u - word_at(bytes, entry - 4u);
+    uint32_t payload = word_at(bytes, variants);
+    assert(word_at(bytes, variants + 4u) == 3u);
+    assert(memcmp(bytes + sizeof(vm_header_t) + payload, "LE!", 3u) == 0);
+    assert(memcmp(bytes + variants + 8u, "BE?", 3u) == 0);
+    assert(word_at(bytes, entry + sizeof(vm_func_header_t) + 4u) == VM_CONST_BASE + payload);
+    assert(word_at(bytes, entry + sizeof(vm_func_header_t) + 16u) == 3u);
+
+    free_vm_emitter(&app);
+    oasm_context_deinit(&context);
+}
+
+TEST("Reject endian variants of different sizes")
+{
+    oasm_context_t context = oasm_context_init_from_string(
+        ".entry main\n.const value 0x01, 0x0001\n"
+        ".func main, args=0, regs=0, returns=0\nexit\n.end\n");
+    vm_emitter_t app;
+
+    assert(oasm_parse(&context).status == OASM_OK);
+    assert(assembler_build(&context, &app).status != OASM_OK);
+    oasm_context_deinit(&context);
+}
+
 TEST("Assemble SPAWN instruction")
 {
     oasm_context_t context = oasm_context_init_from_string(

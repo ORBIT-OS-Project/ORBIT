@@ -31,7 +31,8 @@ core_status_t core_rsrc_share(vm_task_t *task, core_rsrc_handle_t id, vm_task_t 
 void core_rsrc_task_exit(vm_task_t *task);
 void core_task_complete(vm_task_t *task);
 void core_task_cleanup(core_t *core);
-bool vm_verify(vm_task_t *task);
+bool vm_read_header(const void *program, uint32_t size, vm_header_t *header);
+bool vm_prepare(vm_task_t *task);
 bool vm_init_memory(vm_task_t *task);
 void vm_release_memory(vm_task_t *task);
 

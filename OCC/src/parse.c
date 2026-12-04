@@ -1321,6 +1321,26 @@ static void _write_buf(char *buf, uint64_t value, int size)
         buf[i] = (unsigned char) (value >> (8 * i));
 }
 
+static relocation_t *_write_initializer_value(
+    relocation_t *cur, char *buf, int offset, int width, uint64_t value, char **label)
+{
+    if (label == NULL) {
+        _write_buf(buf + offset, value, width);
+        if (value == 0u || (width != 4 && width != 8))
+            return cur;
+    }
+
+    relocation_t *rel = calloc(1, sizeof(*rel));
+    if (!rel)
+        error("out of memory writing ORBIT initializer");
+    rel->offset = offset;
+    rel->width = width;
+    rel->label = label;
+    rel->addend = value;
+    cur->next = rel;
+    return rel;
+}
+
 static relocation_t *_write_gvar_data(
     relocation_t *cur, initializer_t *init, type_t *ty, char *buf, int offset)
 {
@@ -1365,33 +1385,20 @@ static relocation_t *_write_gvar_data(
         float number = _eval_double(init->expr);
         uint32_t bits;
         memcpy(&bits, &number, sizeof(bits));
-        _write_buf(buf + offset, bits, ty->size);
-        return cur;
+        return _write_initializer_value(cur, buf, offset, ty->size, bits, NULL);
     }
 
     if (ty->kind == TYPE_DOUBLE) {
         double number = _eval_double(init->expr);
         uint64_t bits;
         memcpy(&bits, &number, sizeof(bits));
-        _write_buf(buf + offset, bits, ty->size);
-        return cur;
+        return _write_initializer_value(cur, buf, offset, ty->size, bits, NULL);
     }
 
     char **label = NULL;
     uint64_t val = _eval2(init->expr, &label);
 
-    if (!label) {
-        _write_buf(buf + offset, val, ty->size);
-        return cur;
-    }
-
-    relocation_t *rel = calloc(1, sizeof(relocation_t));
-    rel->offset = offset;
-    rel->width = ty->size;
-    rel->label = label;
-    rel->addend = val;
-    cur->next = rel;
-    return cur->next;
+    return _write_initializer_value(cur, buf, offset, ty->size, val, label);
 }
 
 static void _gvar_initializer(token_t **rest, token_t *tok, obj_t *var)

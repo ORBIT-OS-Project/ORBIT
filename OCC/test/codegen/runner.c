@@ -374,15 +374,24 @@ TEST("Diagnose an undefined function before writing bytecode")
 #define LINK_MAIN LINK_DIR "main.c"
 #define LINK_HELPER LINK_DIR "helper.c"
 
+static uint32_t _package_word(const char *bytes)
+{
+    const uint8_t *word = (const uint8_t *) bytes;
+    return (uint32_t) word[0] | (uint32_t) word[1] << 8u | (uint32_t) word[2] << 16u
+           | (uint32_t) word[3] << 24u;
+}
+
 static bool _has_constant(const char *program, const char *value, size_t length)
 {
-    vm_header_t header;
-    memcpy(&header, program, sizeof(header));
-    const char *constant = program + sizeof(header);
-    size_t remaining = header.constants_size;
+    const char *constant = program + sizeof(vm_header_t);
+    uint32_t encoded_size = _package_word(program + offsetof(vm_header_t, constants_size));
+    size_t remaining = encoded_size & ~VM_CONSTANT_FLAGS;
+    if (encoded_size & VM_CONSTANT_VARIANTS_FLAG) {
+        uint32_t trailer_size = _package_word(constant + remaining - sizeof(uint32_t));
+        remaining -= sizeof(trailer_size) + trailer_size;
+    }
     while (remaining >= sizeof(uint32_t)) {
-        uint32_t size;
-        memcpy(&size, constant, sizeof(size));
+        uint32_t size = _package_word(constant);
         remaining -= sizeof(size);
         constant += sizeof(size);
         assert(size <= remaining);
@@ -464,11 +473,25 @@ TEST("Reject incompatible cross-file calls")
 
 TEST("Link writable data and initializer relocations across translation units")
 {
-    char *args[] = {NULL, "-o", "-", LINK_DIR "data_main.c", LINK_DIR "data.c", NULL};
+    char directory[] = "/tmp/occ-data-test.XXXXXX";
+    assert(mkdtemp(directory));
+    char object[sizeof(directory) + sizeof("/data.o")];
+    snprintf(object, sizeof(object), "%s/data.o", directory);
+
     char *program;
     size_t size;
+    char *compile[] = {NULL, "-c", LINK_DIR "data.c", "-o", object, NULL};
+    assert(_run_occ(compile, false, &program, &size) == 0);
+    free(program);
+
+    char *args[] = {NULL, "-o", "-", LINK_DIR "data_main.c", object, NULL};
     assert(_run_occ(args, false, &program, &size) == 0);
+    assert(
+        (_package_word(program + offsetof(vm_header_t, constants_size)) & VM_CONSTANT_FLAGS)
+        == VM_CONSTANT_VARIANTS_FLAG);
     _check_package("linked data", program, size, 0);
+    assert(unlink(object) == 0);
+    assert(rmdir(directory) == 0);
     assert(_has_constant(program, "kept ORBIT literal", sizeof("kept ORBIT literal")));
     assert(!_has_constant(
         program, "unreachable initialized data", sizeof("unreachable initialized data")));

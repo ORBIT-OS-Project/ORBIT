@@ -223,6 +223,106 @@ TEST("Malformed constants load but terminate when accessed beyond their pool")
     _destroy(&task);
 }
 
+TEST("Constant fields are loaded as native values and stay within their payloads")
+{
+    enum { FIRST_FIELD = 16, FIELD_COUNT = 20, MAIN = 21 };
+    const uint32_t words[] = {
+        PROGRAM_HEADER_CONSTANTS(MAIN, VM_CONSTANT_FIELDS_FLAG | 48u),
+        1u,
+        0x00001058u,
+        0x22334400u,
+        0x57415211u,
+        0xabcdef21u,
+        0x23456789u,
+        0x00000001u,
+        9u,
+        4u,
+        17u,
+        8u,
+        2u,
+        FUNCTION_HEADER(0, 5, 15, 0),
+        INSTRUCTION2(VM_OPCODE_MOVIR, VM_CONST_BASE + 9u, 0),
+        INSTRUCTION3(VM_OPCODE_ORAT, 0, 1, 2),
+        INSTRUCTION2(VM_OPCODE_MOVIR, 8u, 1),
+        INSTRUCTION3(VM_OPCODE_ORATL, 0, 1, 3),
+        INSTRUCTION0(VM_OPCODE_EXIT),
+    };
+    uint32_t program[sizeof(words) / sizeof(*words)];
+    uint8_t *bytes = (uint8_t *) program;
+    for (size_t i = 0; i < sizeof(words) / sizeof(*words); i++)
+        for (size_t byte = 0; byte < sizeof(*words); byte++)
+            bytes[i * sizeof(*words) + byte] = (uint8_t) (words[i] >> (8u * byte));
+
+    vm_task_t task;
+    uint64_t wide;
+    _run(program, sizeof(program), &task);
+    memcpy(&wide, &task.locals[3], sizeof(wide));
+    assert(task.locals[2] == 0x11223344u && wide == UINT64_C(0x0123456789abcdef));
+    assert(memcmp((const uint8_t *) task.program + sizeof(vm_header_t) + 13u, "RAW!", 4) == 0);
+    assert(((const vm_header_t *) task.program)->constants_size == 28u);
+    _destroy(&task);
+
+    bytes[BYTE_OFFSET(FIELD_COUNT)] = 0u;
+    assert(!_loads(program, sizeof(program)));
+    bytes[BYTE_OFFSET(FIELD_COUNT)] = 2u;
+    bytes[BYTE_OFFSET(FIRST_FIELD)] = 5u;
+    assert(!_loads(program, sizeof(program)));
+    bytes[BYTE_OFFSET(FIRST_FIELD)] = 9u;
+    bytes[BYTE_OFFSET(FIRST_FIELD + 1)] = 2u;
+    assert(!_loads(program, sizeof(program)));
+    bytes[BYTE_OFFSET(FIRST_FIELD + 1)] = 4u;
+    bytes[BYTE_OFFSET(FIRST_FIELD + 2)] = 12u;
+    assert(!_loads(program, sizeof(program)));
+    bytes[BYTE_OFFSET(FIRST_FIELD + 2)] = 18u;
+    assert(!_loads(program, sizeof(program)));
+}
+
+TEST("The loader selects a constant variant and validates its full payload range")
+{
+    enum { VARIANT = 11, MAIN = 15 };
+    const uint32_t words[] = {
+        PROGRAM_HEADER_CONSTANTS(MAIN, VM_CONSTANT_VARIANTS_FLAG | 24u),
+        3u,
+        0x0021454cu,
+        4u,
+        3u,
+        0x003f4542u,
+        12u,
+        FUNCTION_HEADER(0, 0, 1, 0),
+        INSTRUCTION0(VM_OPCODE_EXIT),
+    };
+    uint32_t program[sizeof(words) / sizeof(*words)];
+    uint8_t *bytes = (uint8_t *) program;
+    for (size_t i = 0; i < sizeof(words) / sizeof(*words); i++)
+        for (size_t byte = 0; byte < sizeof(*words); byte++)
+            bytes[i * sizeof(*words) + byte] = (uint8_t) (words[i] >> (8u * byte));
+
+    vm_task_t task;
+    _init_task(program, sizeof(program), &task);
+    const vm_header_t *header = (const vm_header_t *) task.program;
+    assert(header->constants_size == 8u);
+    const char *payload = (const char *) task.program + sizeof(*header) + 4u;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    assert(memcmp(payload, "BE?", 3u) == 0);
+#else
+    assert(memcmp(payload, "LE!", 3u) == 0);
+#endif
+    assert(memcmp(bytes + sizeof(*header) + 4u, "LE!", 3u) == 0);
+    _destroy(&task);
+
+    bytes[BYTE_OFFSET(VARIANT)] = 5u;
+    assert(!_loads(program, sizeof(program)));
+    bytes[BYTE_OFFSET(VARIANT)] = 4u;
+    bytes[BYTE_OFFSET(VARIANT + 1)] = 2u;
+    assert(!_loads(program, sizeof(program)));
+    bytes[BYTE_OFFSET(VARIANT + 1)] = 3u;
+    bytes[BYTE_OFFSET(VARIANT + 3)] = 8u;
+    assert(!_loads(program, sizeof(program)));
+    bytes[BYTE_OFFSET(VARIANT + 3)] = 12u;
+    bytes[offsetof(vm_header_t, constants_size) + 3u] = 0xc0u;
+    assert(!_loads(program, sizeof(program)));
+}
+
 TEST("JUMPR targets are checked at runtime")
 {
     const uint32_t targets[] = {BYTE_OFFSET(15), BYTE_OFFSET(24), BYTE_OFFSET(14) + 2u};

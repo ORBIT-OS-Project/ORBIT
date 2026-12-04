@@ -89,6 +89,7 @@ struct _ast
         {
             char *name;
             ast_t *value;
+            ast_t *big_endian_value;
         } binding;
         struct
         {

@@ -459,6 +459,14 @@ static oasm_status_t _declaration(oasm_context_t *context, ast_t **out)
         status = _operand(context, &node->data.binding.value);
         if (status.status != OASM_OK)
             return status;
+        if (node->type == AST_NODE_CONST && current->type == TOKEN_COMMA) {
+            status = _advance(context);
+            if (status.status != OASM_OK)
+                return status;
+            status = _operand(context, &node->data.binding.big_endian_value);
+            if (status.status != OASM_OK)
+                return status;
+        }
         *out = node;
     }
     return _finish_line(context);

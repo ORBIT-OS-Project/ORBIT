@@ -13,6 +13,9 @@
 #include <CORE/core.h>
 
 #define VM_MAGIC 0xfdfd0000
+#define VM_CONSTANT_FIELDS_FLAG 0x80000000u
+#define VM_CONSTANT_VARIANTS_FLAG 0x40000000u
+#define VM_CONSTANT_FLAGS (VM_CONSTANT_FIELDS_FLAG | VM_CONSTANT_VARIANTS_FLAG)
 
 #define VM_FOR_EACH_OPCODE(X) \
     X(EXIT, 0x00, 1, "") \
@@ -194,7 +197,10 @@
     X(LISTS, 0xB0, 5, "rRRr") \
     X(CONTROLS, 0xB1, 6, "rrRRr") \
     X(CLOSES, 0xB2, 3, "rr") \
-    X(SPAWN, 0xB3, 4, "Rrr")
+    X(SPAWN, 0xB3, 4, "Rrr") \
+    X(ITOL, 0xB4, 3, "rR") \
+    X(UTOUL, 0xB5, 3, "rR") \
+    X(ULTOU, 0xB6, 3, "Rr")
 
 typedef uint32_t vm_opcode_t;
 enum {
@@ -205,6 +211,12 @@ enum {
 };
 
 #define VM_FUNC_HEADER_SIZE ((uint32_t) sizeof(vm_func_header_t))
+
+typedef struct
+{
+    uint32_t offset;
+    uint32_t width;
+} vm_const_field_t;
 
 typedef struct
 {

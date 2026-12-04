@@ -173,6 +173,20 @@ static node_t *_low_word_source(node_t *node)
     return node;
 }
 
+static int _word_register(codegen_t *gen, node_t *node, int dst)
+{
+    int src = _local_register(node);
+    if (src < 0) {
+        _expr(gen, node, dst);
+        src = dst;
+    }
+    if (_words(node->ty) == 1)
+        return src;
+    _reserve(gen, dst);
+    _unary(gen, VM_OPCODE_ULTOU, src, dst);
+    return dst;
+}
+
 static int _pointer_offset(codegen_t *gen, node_t *node, int dst)
 {
     node = _low_word_source(node);
@@ -180,11 +194,7 @@ static int _pointer_offset(codegen_t *gen, node_t *node, int dst)
         node_t *scale = _low_word_source(node->rhs);
         if (scale->kind == NODE_NUM) {
             node_t *index = _low_word_source(node->lhs);
-            int reg = _local_register(index);
-            if (reg < 0) {
-                reg = dst;
-                _expr(gen, index, reg);
-            }
+            int reg = _word_register(gen, index, dst);
             if ((uint32_t) scale->val == 1u)
                 return reg;
             _reserve(gen, dst + 1);
@@ -193,11 +203,7 @@ static int _pointer_offset(codegen_t *gen, node_t *node, int dst)
             return dst;
         }
     }
-    int reg = _local_register(node);
-    if (reg >= 0)
-        return reg;
-    _expr(gen, node, dst);
-    return dst;
+    return _word_register(gen, node, dst);
 }
 
 static void _truth(codegen_t *gen, node_t *node, int reg)
@@ -290,14 +296,13 @@ static void _cast_integer(codegen_t *gen, type_t *from, type_t *to, int dst)
     }
 
     if (_words(to) == 2 && _words(from) == 1) {
-        _imm(gen, 0, tmp);
-        if (is_integer(from) && !from->is_unsigned && from->kind != TYPE_BOOL) {
-            _reserve(gen, tmp + 1);
-            _binary(gen, VM_OPCODE_LTI, dst, tmp, tmp + 1);
-            _binary(gen, VM_OPCODE_SUB, tmp, tmp + 1, tmp);
-        }
+        bool sign = is_integer(from) && !from->is_unsigned && from->kind != TYPE_BOOL;
+        _reserve(gen, dst + 1);
+        _unary(gen, sign ? VM_OPCODE_ITOL : VM_OPCODE_UTOUL, dst, dst);
         return;
     }
+    if (_words(to) == 1 && _words(from) == 2)
+        _unary(gen, VM_OPCODE_ULTOU, dst, dst);
 
     if (to->size >= 4)
         return;
@@ -514,6 +519,7 @@ static void _binary_expr(codegen_t *gen, node_t *node, int tmp, int dst)
         return;
     }
 
+    bool shift = node->kind == NODE_SHL || node->kind == NODE_SHR;
     bool signed_shift = node->kind == NODE_SHR && !node->lhs->ty->is_unsigned;
     bool wide_compare = words == 2 && (node->kind == NODE_EQ || node->kind == NODE_NE);
     if (!signed_shift && !wide_compare) {
@@ -523,7 +529,9 @@ static void _binary_expr(codegen_t *gen, node_t *node, int tmp, int dst)
             _expr(gen, node->lhs, tmp);
             left = tmp;
         }
-        if (right < 0) {
+        if (shift && _words(node->rhs->ty) == 2)
+            right = _word_register(gen, node->rhs, rhs);
+        else if (right < 0) {
             _expr(gen, node->rhs, rhs);
             right = rhs;
         }
@@ -532,22 +540,24 @@ static void _binary_expr(codegen_t *gen, node_t *node, int tmp, int dst)
     }
 
     _expr(gen, node->lhs, tmp);
-    _expr(gen, node->rhs, rhs);
     if (signed_shift) {
+        int right = _word_register(gen, node->rhs, rhs);
         int sign = rhs + 1;
-        int zero = sign + 1;
+        int zero = sign + words;
         uint32_t xor = words == 2 ? VM_OPCODE_XORL : VM_OPCODE_XOR;
-        _reserve(gen, zero);
-        _imm(gen, 0, zero);
-        _binary(gen, VM_OPCODE_LTI, tmp + words - 1, zero, sign);
-        _binary(gen, VM_OPCODE_SUB, zero, sign, sign);
+        _reserve(gen, zero + words - 1);
+        _constant(gen, 0, zero, words);
+        _binary(gen, words == 2 ? VM_OPCODE_LTL : VM_OPCODE_LTI, tmp, zero, sign);
         if (words == 2)
-            _move(gen, sign, zero, 1);
+            _unary(gen, VM_OPCODE_UTOUL, sign, sign);
+        _binary(gen, words == 2 ? VM_OPCODE_SUBL : VM_OPCODE_SUB, zero, sign, sign);
         _binary(gen, xor, tmp, sign, tmp);
-        _binary(gen, op, tmp, rhs, tmp);
+        _binary(gen, op, tmp, right, tmp);
         _binary(gen, xor, tmp, sign, dst);
         return;
     }
+
+    _expr(gen, node->rhs, rhs);
     if (wide_compare) {
         _binary(gen, VM_OPCODE_XORL, tmp, rhs, tmp);
         _binary(gen, VM_OPCODE_OR, tmp, tmp + 1, tmp);
@@ -850,7 +860,7 @@ static void _discard_expression(codegen_t *gen, node_t *node, int tmp)
         }
         if ((node->lhs->kind != NODE_VAR || !node->lhs->var->is_local) && is_integer(node->ty)
             && node->ty->kind != TYPE_BOOL && node->ty->size < WORD_BYTES && rhs->kind == NODE_CAST
-            && _is_scalar(rhs->lhs->ty)) {
+            && _is_scalar(rhs->lhs->ty) && _words(rhs->lhs->ty) == 1) {
             _expr(gen, rhs->lhs, tmp);
             _store(gen, node->lhs, tmp + 1, tmp);
             return;
@@ -1004,6 +1014,33 @@ static void _function(obj_t *fn, function_t *function)
     function->returns = return_words;
 }
 
+static void _wide_literal(data_symbol_t *data, uint32_t width)
+{
+    char *bytes = malloc(data->size);
+    if (!bytes)
+        error("out of memory generating ORBIT literal");
+
+    size_t capacity = 0;
+    for (uint32_t at = 0; at < data->size; at += width) {
+        uint32_t value;
+        if (width == 2u) {
+            uint16_t unit;
+            memcpy(&unit, data->init + at, sizeof(unit));
+            value = unit;
+        } else {
+            memcpy(&value, data->init + at, sizeof(value));
+        }
+        for (uint32_t i = 0; i < width; i++)
+            bytes[at + i] = (char) (value >> (8u * i));
+        if (width == 4u && value != 0u) {
+            if (data->field_count == capacity)
+                data->fields = object_grow(data->fields, &capacity, sizeof(*data->fields));
+            data->fields[data->field_count++] = (vm_const_field_t){at, width};
+        }
+    }
+    data->init = bytes;
+}
+
 static void _data_symbols(obj_t *prog, object_t *object)
 {
     hash_map_t symbols = {};
@@ -1027,14 +1064,22 @@ static void _data_symbols(obj_t *prog, object_t *object)
         data->is_local = var->is_static;
         data->is_literal = var->is_string_literal;
         data->init = var->init_data;
-        size_t capacity = 0;
+        if (data->is_literal && var->ty->base->size > 1)
+            _wide_literal(data, var->ty->base->size);
+        size_t ref_capacity = 0, field_capacity = data->field_count;
         for (relocation_t *rel = var->rel; rel; rel = rel->next) {
+            if (rel->label == NULL) {
+                if (data->field_count == field_capacity)
+                    data->fields = object_grow(data->fields, &field_capacity, sizeof(*data->fields));
+                data->fields[data->field_count++] = (vm_const_field_t){rel->offset, rel->width};
+                continue;
+            }
             char *name = *rel->label;
             if (!name)
                 error("unsupported initializer relocation in %s", var->name);
             obj_t *target = hashmap_get(&symbols, name);
-            if (data->ref_count == capacity)
-                data->refs = object_grow(data->refs, &capacity, sizeof(*data->refs));
+            if (data->ref_count == ref_capacity)
+                data->refs = object_grow(data->refs, &ref_capacity, sizeof(*data->refs));
             data->refs[data->ref_count++] = (data_ref_t){
                 .name = name,
                 .offset = rel->offset,

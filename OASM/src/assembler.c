@@ -245,13 +245,13 @@ static bool _integer_bytes(
 static oasm_status_t _constant_data(
     const ast_program_t *program,
     mem_arena_t *scratch,
-    const ast_t *binding,
+    const ast_t *operand,
     unsigned char **bytes,
     size_t *size)
 {
-    const ast_t *value = _resolve_value(program, binding->data.binding.value, 64);
+    const ast_t *value = _resolve_value(program, operand, 64);
     if (value == NULL)
-        return oasm_error(binding->token, "undefined or cyclic constant value");
+        return oasm_error(operand->token, "undefined or cyclic constant value");
     if (value->type == AST_NODE_STRING) {
         if (!_string_bytes(scratch, value->data.text, bytes, size))
             return oasm_error(value->token, "invalid string or out of memory");
@@ -281,9 +281,11 @@ static bool _constant_size(const ast_program_t *program, const ast_t *operand, u
     mem_arena_init(&scratch, oasm_host_allocator());
     unsigned char *bytes;
     size_t size = 0;
-    bool valid = symbol != NULL && symbol->type == AST_NODE_CONST
-                 && _constant_data(program, &scratch, symbol, &bytes, &size).status == OASM_OK
-                 && size <= UINT32_MAX;
+    bool valid
+        = symbol != NULL && symbol->type == AST_NODE_CONST
+          && _constant_data(program, &scratch, symbol->data.binding.value, &bytes, &size).status
+                 == OASM_OK
+          && size <= UINT32_MAX;
     mem_arena_deinit(&scratch);
     *out = (uint32_t) size;
     return valid;
@@ -448,13 +450,28 @@ static oasm_status_t _make_constants(
         oasm_status_t status;
         if (node->type != AST_NODE_CONST)
             continue;
-        status = _constant_data(program, scratch, node, &bytes, &size);
+        status = _constant_data(program, scratch, node->data.binding.value, &bytes, &size);
         if (status.status != OASM_OK)
             return status;
         if (size > UINT32_MAX)
             return oasm_error(node->token, "constant is too large");
-        if (new_vm_constant(app, bytes, size) == NULL)
-            return oasm_error(node->token, "out of memory");
+
+        vm_emit_block_t *constant;
+        const ast_t *big_endian = node->data.binding.big_endian_value;
+        if (big_endian == NULL)
+            constant = new_vm_constant(app, bytes, size);
+        else {
+            unsigned char *variant;
+            size_t variant_size;
+            status = _constant_data(program, scratch, big_endian, &variant, &variant_size);
+            if (status.status != OASM_OK)
+                return status;
+            if (variant_size != size)
+                return oasm_error(big_endian->token, "constant variants must have equal sizes");
+            constant = new_vm_endian_constant(app, bytes, variant, size);
+        }
+        if (constant == NULL)
+            return oasm_error(node->token, "cannot emit constant");
     }
     return oasm_ok();
 }

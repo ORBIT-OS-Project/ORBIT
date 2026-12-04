@@ -68,6 +68,8 @@ struct _data_symbol
     bool is_literal;
     bool reachable;
     const char *init;
+    vm_const_field_t *fields;
+    uint32_t field_count;
     data_ref_t *refs;
     uint32_t ref_count;
     vm_emit_block_t *block;

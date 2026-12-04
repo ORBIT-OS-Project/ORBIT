@@ -111,22 +111,168 @@ static bool _verify_operands(
     return true;
 }
 
-bool vm_verify(vm_task_t *task)
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+static void _swap_words(uint32_t *words, uint32_t count)
 {
-    const vm_header_t *header = (const vm_header_t *) task->program;
+    for (uint32_t i = 0; i < count; i++)
+        words[i] = __builtin_bswap32(words[i]);
+}
+#endif
+
+bool vm_read_header(const void *program, uint32_t size, vm_header_t *header)
+{
+    if (program == NULL || size % VM_WORD_SIZE != 0u || size < VM_HEADER_SIZE)
+        return false;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint32_t words[sizeof(*header) / sizeof(uint32_t)];
+    memcpy(words, program, sizeof(words));
+    _swap_words(words, sizeof(words) / sizeof(*words));
+    memcpy(header, words, sizeof(*header));
+#else
+    memcpy(header, program, sizeof(*header));
+#endif
+    uint32_t constants_size = header->constants_size & ~VM_CONSTANT_FLAGS;
+    return header->magic == VM_MAGIC && constants_size % VM_WORD_SIZE == 0u
+           && (header->constants_size & VM_CONSTANT_FLAGS) != VM_CONSTANT_FLAGS
+           && constants_size <= size - VM_HEADER_SIZE
+           && constants_size <= VM_STACK_BASE - VM_CONST_BASE
+           && header->global_regs <= UINT32_MAX / VM_WORD_SIZE
+           && header->stack_size % VM_WORD_SIZE == 0u
+           && header->stack_size <= VM_HEAP_BASE - VM_STACK_BASE;
+}
+
+static uint32_t _read_little_word(const uint8_t *bytes)
+{
+    uint32_t word;
+    memcpy(&word, bytes, sizeof(word));
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    word = __builtin_bswap32(word);
+#endif
+    return word;
+}
+
+static bool _prepare_constants(uint8_t *pool, uint32_t *pool_size, uint32_t flags)
+{
+    uint32_t size = *pool_size;
+    uint32_t count = 0, remaining = 0;
+    const uint8_t *fields = NULL, *variants = NULL;
+    if (flags == VM_CONSTANT_FIELDS_FLAG) {
+        if (size < VM_WORD_SIZE)
+            return false;
+        size -= VM_WORD_SIZE;
+        count = _read_little_word(pool + size);
+        if (count == 0u || count > size / sizeof(vm_const_field_t))
+            return false;
+        size -= count * (uint32_t) sizeof(vm_const_field_t);
+        fields = pool + size;
+    } else if (flags == VM_CONSTANT_VARIANTS_FLAG) {
+        if (size < VM_WORD_SIZE)
+            return false;
+        size -= VM_WORD_SIZE;
+        remaining = _read_little_word(pool + size);
+        if (remaining == 0u || remaining > size || remaining % VM_WORD_SIZE != 0u)
+            return false;
+        size -= remaining;
+        variants = pool + size;
+    }
+    *pool_size = size;
+#if __BYTE_ORDER__ != __ORDER_BIG_ENDIAN__
+    if (flags == 0u)
+        return true;
+#endif
+
+    for (uint32_t at = 0; size - at >= VM_WORD_SIZE;) {
+        uint32_t bytes = _read_little_word(pool + at);
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        memcpy(pool + at, &bytes, sizeof(bytes));
+#endif
+        uint32_t payload = at + VM_WORD_SIZE;
+        if (bytes > size - payload)
+            return flags == 0u;
+        at = payload + bytes;
+
+        if (remaining != 0u) {
+            if (remaining < 2u * VM_WORD_SIZE)
+                return false;
+            uint32_t offset = _read_little_word(variants);
+            if (offset < at) {
+                uint32_t length = _read_little_word(variants + VM_WORD_SIZE);
+                uint32_t padded = MEM_ALIGN_TO(bytes, VM_WORD_SIZE);
+                if (offset != payload || length != bytes || length == 0u
+                    || padded > remaining - 2u * VM_WORD_SIZE)
+                    return false;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                memcpy(pool + payload, variants + 2u * VM_WORD_SIZE, bytes);
+#endif
+                variants += padded + 2u * VM_WORD_SIZE;
+                remaining -= padded + 2u * VM_WORD_SIZE;
+            }
+        }
+
+        while (count != 0u) {
+            uint32_t offset = _read_little_word(fields);
+            uint32_t width = _read_little_word(fields + VM_WORD_SIZE);
+            if (offset >= at)
+                break;
+            if ((width != 4u && width != 8u) || offset < payload || width > at - offset)
+                return false;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            for (uint32_t i = 0; i < width / 2u; i++) {
+                uint8_t first = pool[offset + i];
+                pool[offset + i] = pool[offset + width - i - 1u];
+                pool[offset + width - i - 1u] = first;
+            }
+#endif
+            payload = offset + width;
+            fields += sizeof(vm_const_field_t);
+            count--;
+        }
+    }
+    return count == 0u && remaining == 0u;
+}
+
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+static void _swap_operands(uint32_t *code, uint32_t opcode)
+{
+    const char *operands = _instruction_operands[opcode];
+    uint32_t *word = code + 1;
+    for (; *operands != '\0'; operands++, word++) {
+        if (*operands == 'q') {
+            uint32_t high = __builtin_bswap32(word[1]);
+            word[1] = __builtin_bswap32(word[0]);
+            word[0] = high;
+            word++;
+        } else
+            *word = __builtin_bswap32(*word);
+    }
+}
+#endif
+
+bool vm_prepare(vm_task_t *task)
+{
+    vm_header_t *header = (vm_header_t *) task->program;
     const vm_func_header_t *func;
     uint32_t offset, start, end, at, opcode = VM_OPCODE_EXIT, pass;
+    uint32_t constants_size = header->constants_size & ~VM_CONSTANT_FLAGS;
+    uint32_t functions_start = VM_HEADER_SIZE + constants_size;
 
-    if (header->constants_size % VM_WORD_SIZE != 0u)
+    if (!_prepare_constants(
+            (uint8_t *) task->program + VM_HEADER_SIZE,
+            &constants_size,
+            header->constants_size & VM_CONSTANT_FLAGS))
         return false;
+    header->constants_size = constants_size;
     task->marks = mem_arena_alloc(&task->arena, 2u * (size_t) _marks_size(task));
     if (task->marks == NULL)
         return false;
     for (pass = 0; pass < 2u; pass++) {
-        for (offset = VM_HEADER_SIZE + header->constants_size; offset < task->program_size;
-             offset = end) {
+        for (offset = functions_start; offset < task->program_size; offset = end) {
             if (task->program_size - offset < VM_FUNC_HEADER_SIZE)
                 return false;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            if (pass == 0u)
+                _swap_words(&task->program[offset / VM_WORD_SIZE], VM_FUNC_HEADER_SIZE / VM_WORD_SIZE);
+#endif
             func = (const vm_func_header_t *) ((const uint8_t *) task->program + offset);
             start = offset + VM_FUNC_HEADER_SIZE;
             if (func->args > func->regs || func->return_size > func->regs || func->code_size == 0u
@@ -137,13 +283,21 @@ bool vm_verify(vm_task_t *task)
             if (pass == 0u)
                 _mark(task->marks + _marks_size(task), offset);
             for (at = start; at < end; at += _instruction_words[opcode] * VM_WORD_SIZE) {
-                opcode = task->program[at / VM_WORD_SIZE];
+                uint32_t *code = &task->program[at / VM_WORD_SIZE];
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                if (pass == 0u)
+                    *code = __builtin_bswap32(*code);
+#endif
+                opcode = *code;
                 if (opcode >= VM_OPCODE_COUNT
                     || _instruction_words[opcode] * VM_WORD_SIZE > end - at)
                     return false;
-                if (pass == 0u)
+                if (pass == 0u) {
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                    _swap_operands(code, opcode);
+#endif
                     _mark(task->marks, at);
-                else if (!_verify_operands(task, func, start, &task->program[at / VM_WORD_SIZE]))
+                } else if (!_verify_operands(task, func, start, code))
                     return false;
             }
             if (opcode != VM_OPCODE_EXIT && opcode != VM_OPCODE_RET && opcode != VM_OPCODE_JUMP
@@ -454,6 +608,8 @@ VM_INLINE bool _scalar_access(
     }
     if (load && width == 1u)
         *reg = bytes[0];
+    else if (!load && width == 1u)
+        *bytes = (uint8_t) *reg;
     else if (load)
         memmove(reg, bytes, width);
     else
@@ -979,6 +1135,9 @@ _op_VM_OPCODE_EXIT:
         t.globals[op2] = t.locals[op1];
         t.globals[op2 + 1] = t.locals[op1 + 1];
     });
+    _CONVERT_OP(VM_OPCODE_ITOL, int32_t, int64_t, true);
+    _CONVERT_OP(VM_OPCODE_UTOUL, uint32_t, uint64_t, true);
+    _CONVERT_OP(VM_OPCODE_ULTOU, uint64_t, uint32_t, true);
     _CONVERT_OP(VM_OPCODE_ITOF, int32_t, float, true);
     _CONVERT_OP(VM_OPCODE_ITOD, int32_t, double, true);
     _CONVERT_OP(VM_OPCODE_UTOF, uint32_t, float, true);

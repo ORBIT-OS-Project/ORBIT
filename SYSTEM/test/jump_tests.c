@@ -2,6 +2,38 @@
 
 #include "utils.h"
 
+TEST("Packages load from little-endian bytes with unaligned constant lengths")
+{
+    enum { MAIN = 12, TAKEN = 27 };
+    const uint32_t words[] = {
+        PROGRAM_HEADER_CONSTANTS(MAIN, 12),
+        1u,
+        0x00000341u,
+        0x44434200u,
+        FUNCTION_HEADER(0, 5, 21, 0),
+        INSTRUCTION3(VM_OPCODE_MOVIRL, 0x12345678u, 0x3ff00000u, 0),
+        INSTRUCTION4(VM_OPCODE_JEDRI, 0, 0x12345678u, 0x3ff00000u, BYTE_OFFSET(TAKEN)),
+        INSTRUCTION0(VM_OPCODE_EXIT),
+        INSTRUCTION2(VM_OPCODE_MOVIR, VM_CONST_BASE + 5u, 2),
+        INSTRUCTION3(VM_OPCODE_ORAT, 2, 3, 4),
+        INSTRUCTION2(VM_OPCODE_MOVIR, 1, 3),
+        INSTRUCTION0(VM_OPCODE_EXIT),
+    };
+    uint32_t package[sizeof(words) / sizeof(*words)];
+    uint8_t *bytes = (uint8_t *) package;
+    vm_task_t task;
+
+    for (size_t i = 0; i < sizeof(words) / sizeof(*words); i++)
+        for (size_t byte = 0; byte < sizeof(*words); byte++)
+            bytes[i * sizeof(*words) + byte] = (uint8_t) (words[i] >> (8u * byte));
+
+    _run(package, sizeof(package), &task);
+    assert(task.locals[3] == 1u && task.locals[4] == 3u);
+    assert(memcmp((const uint8_t *) task.program + sizeof(vm_header_t) + 9u, "BCD", 3) == 0);
+    assert(bytes[sizeof(vm_header_t) + 5u] == 3u);
+    _destroy(&task);
+}
+
 TEST("EQ and NE store the comparison result")
 {
     enum { MAIN = 9 };
