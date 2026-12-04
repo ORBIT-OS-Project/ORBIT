@@ -1,9 +1,15 @@
 # ORBIT
 
-> [!WARNING]
-> Both the project and the documentation are still a work in progress and are a subject to change.
+<p align="center">
+    <img src="assets/orbit_dark-monochrome-outlined-logo-transparent.svg" alt="ORBIT" width="200">
+</p>
 
 **ORBIT** is a VM-based operating system designed for resource efficiency, portability and reimplementability.
+
+Logo by [Abderahmane Djaker](https://salad.lain.ch/).
+
+> [!WARNING]
+> Both the project and the documentation are still a work in progress and are a subject to change.
 
 ## Principles & Goals
 
