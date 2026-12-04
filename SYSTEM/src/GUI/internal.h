@@ -18,8 +18,8 @@
 #define WINDOW_MAX_TABS 8
 #define MENUBAR_HEIGHT 18
 #define MENUBAR_ITEM_HEIGHT 17
-#define GUI_ABOUT_PATH "/file/system/apps/about.orb"
-#define GUI_DEMO_PATH "/file/system/apps/gui-demo.orb"
+#define GUI_ABOUT_PATH "file://system/apps/about.orb"
+#define GUI_DEMO_PATH "file://system/apps/gui-demo.orb"
 
 #define OGD_MAX_NODES 1024u
 #define OGD_MAX_STRING_BYTES 4096u

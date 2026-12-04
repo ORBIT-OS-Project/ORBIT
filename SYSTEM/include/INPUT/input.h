@@ -8,8 +8,8 @@
 
 #include <CORE/rsmgr.h>
 
-#define INPUT_KEYBOARD_PATH "/device/keyboard"
-#define INPUT_MOUSE_PATH "/device/mouse"
+#define INPUT_KEYBOARD_PATH "device://keyboard"
+#define INPUT_MOUSE_PATH "device://mouse"
 
 /* Nonblocking read of whole events from a shared FIFO. */
 #define INPUT_OP_READ 1u

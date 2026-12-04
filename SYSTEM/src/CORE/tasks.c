@@ -137,13 +137,6 @@ static char *_copy_string(mem_arena_t *arena, const char *string)
     return copy;
 }
 
-static char *_copy_path(mem_arena_t *arena, const char *path)
-{
-    if (path == NULL || path[0] != '/')
-        return NULL;
-    return _copy_string(arena, path);
-}
-
 static bool _valid_relative_path(const char *path)
 {
     while (*path != '\0') {
@@ -602,10 +595,10 @@ core_status_t core_task_spawn_request(
     if (status != CORE_OK)
         goto done;
     {
-        char path[sizeof("/task/") + 10u] = "/task/";
+        char path[sizeof("task://") + 10u] = "task://";
         core_rsrc_request_t open_request = {.op = CORE_RSRC_OPEN, .rights = CORE_FS_RIGHT_DESCRIBE};
         core_rsrc_result_t open_result;
-        _format_id(spawned->id, path + sizeof("/task/") - 1u);
+        _format_id(spawned->id, path + sizeof("task://") - 1u);
         open_request.path = path;
         status = core_rsrc_call(task, &open_request, &open_result, NULL);
         if (status != CORE_OK)
@@ -671,7 +664,7 @@ core_status_t core_task_rewrite(
     uint32_t *out_rights,
     bool *out_shared)
 {
-    const char *cursor = path, *component;
+    const char *cursor, *component;
     core_task_record_t *record;
     _task_binding_t *binding;
     char *redirect;
@@ -682,9 +675,9 @@ core_status_t core_task_rewrite(
     *out_shared = false;
     if (task == NULL || task->core == NULL || path == NULL)
         return CORE_ERROR_INVALID_ARGUMENT;
-    if (!_next_component(&cursor, &component, &size) || size != 4u
-        || memcmp(component, "task", 4u) != 0)
+    if (strncmp(path, "task://", sizeof("task://") - 1u) != 0)
         return CORE_OK;
+    cursor = path + sizeof("task://") - 1u;
     if (!_next_component(&cursor, &component, &size) || size != 4u
         || memcmp(component, "self", 4u) != 0)
         return CORE_OK;
@@ -707,7 +700,7 @@ core_status_t core_task_rewrite(
         return CORE_ERROR_NOT_FOUND;
     }
     if (*cursor == '\0') {
-        redirect = _copy_path(arena, binding->path);
+        redirect = _copy_string(arena, binding->path);
         *out_shared = binding->kind == CORE_RSRC_KIND_RESOURCE;
     } else if (binding->kind != CORE_RSRC_KIND_DIRECTORY) {
         hal_lock_release(&_task_lock);
@@ -1009,5 +1002,5 @@ static const core_rsrc_ops_t _task_ops = {
 
 core_status_t core_task_mount(core_t *core)
 {
-    return core_rsrc_mount(core, "/task", &_task_ops, core);
+    return core_rsrc_mount(core, "task://", &_task_ops, core);
 }

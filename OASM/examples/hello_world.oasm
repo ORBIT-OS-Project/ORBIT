@@ -7,7 +7,7 @@
 .equ WRITE_RIGHT, 2
 .equ WRITE_OP, 2
 
-.const serial_path "/device/serial"
+.const serial_path "device://serial"
 .const greeting "\0\0\0\0\0\0\0\0Hello, world!\n"
 
 .func main, args=0, regs=8, returns=0

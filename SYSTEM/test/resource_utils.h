@@ -16,7 +16,7 @@
 static inline void _init_task_with_tmpfs(const uint32_t *program, uint32_t size, vm_task_t *task)
 {
     _init_task(program, size, task);
-    assert(core_tmpfs_mount(task->core, "/file/system") != NULL);
+    assert(core_tmpfs_mount(task->core, "file://system") != NULL);
 }
 
 static inline void _put_word(uint8_t *buffer, uint32_t *offset, uint32_t value)

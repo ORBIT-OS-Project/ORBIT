@@ -54,7 +54,7 @@ enum {
     UI_INFO_FLAGS = offsetof(gui_surface_info_t, flags) / sizeof(uint32_t),
 };
 
-static const char _surface_path[] = "/task/self/resources/surface";
+static const char _surface_path[] = "task://self/resources/surface";
 
 static inline int _ui_open_resource(
     const char *path, uint32_t size, uint32_t rights, uint32_t *handle)

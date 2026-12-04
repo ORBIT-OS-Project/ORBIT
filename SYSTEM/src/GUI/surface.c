@@ -8,8 +8,8 @@
 
 #include "internal.h"
 
-#define SURFACE_PATH "/surface"
-#define SURFACE_PATH_SIZE sizeof(SURFACE_PATH "/4294967295")
+#define SURFACE_PATH "surface://"
+#define SURFACE_PATH_SIZE sizeof(SURFACE_PATH "4294967295")
 #define SURFACE_CLOSE_DELAY_MS 1500u
 
 typedef struct _surface_store _surface_store_t;
@@ -104,8 +104,8 @@ static void _release(void *resource)
 static uint32_t _format_path(uint32_t number, char path[SURFACE_PATH_SIZE])
 {
     char digits[SURFACE_PATH_SIZE];
-    uint32_t count = 0, size = sizeof(SURFACE_PATH "/") - 1u;
-    memcpy(path, SURFACE_PATH "/", size);
+    uint32_t count = 0, size = sizeof(SURFACE_PATH) - 1u;
+    memcpy(path, SURFACE_PATH, size);
     do
         digits[count++] = (char) ('0' + number % 10u);
     while ((number /= 10u) != 0);

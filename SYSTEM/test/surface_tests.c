@@ -15,7 +15,7 @@ TEST("Surface creation, description and close")
     core_rsrc_result_t result;
     core_rsrc_request_t describe = {
         .op = CORE_RSRC_DESCRIBE,
-        .path = "/surface/0",
+        .path = "surface://0",
         .max_bytes = sizeof(info),
     };
     void *output;
@@ -24,9 +24,9 @@ TEST("Surface creation, description and close")
     _init_task(program, sizeof(program), &task);
     assert(gui_surface_mount(&task, 240, 160) == CORE_OK);
     assert(
-        _open_path(&task, "/surface", GUI_SURFACE_RIGHT_EDIT, &root)
+        _open_path(&task, "surface://", GUI_SURFACE_RIGHT_EDIT, &root)
         == CORE_ERROR_PERMISSION_DENIED);
-    assert(_open_path(&task, "/surface", GUI_SURFACE_RIGHT_CREATE, &root) == CORE_OK);
+    assert(_open_path(&task, "surface://", GUI_SURFACE_RIGHT_CREATE, &root) == CORE_OK);
     assert(
         _control_handle(
             &task,
@@ -34,7 +34,7 @@ TEST("Surface creation, description and close")
             GUI_SURFACE_OP_CREATE,
             &info,
             sizeof(info),
-            sizeof("/surface/0") - 2u,
+            sizeof("surface://0") - 2u,
             &output,
             &size)
         == CORE_ERROR_OUT_OF_RANGE);
@@ -46,15 +46,15 @@ TEST("Surface creation, description and close")
     assert(
         _control_handle(&task, root, GUI_SURFACE_OP_CREATE, &info, sizeof(info), 32, &output, &size)
         == CORE_OK);
-    assert(size == sizeof("/surface/0") - 1u && memcmp(output, "/surface/0", size) == 0);
+    assert(size == sizeof("surface://0") - 1u && memcmp(output, "surface://0", size) == 0);
     assert(core_rsrc_call(&task, &describe, &result, _scratch()) == CORE_OK);
     assert(result.byte_count == sizeof(info));
     memcpy(&info, result.bytes, sizeof(info));
     assert(info.width > 0 && info.height > 0 && (info.flags & GUI_SURFACE_RESIZABLE) != 0);
-    assert(_open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EVENTS, &events) == CORE_OK);
-    assert(_open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_OK);
+    assert(_open_path(&task, "surface://0", GUI_SURFACE_RIGHT_EVENTS, &events) == CORE_OK);
+    assert(_open_path(&task, "surface://0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_OK);
     assert(_close_handle(&task, surface) == CORE_OK);
-    assert(_open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_OK);
+    assert(_open_path(&task, "surface://0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_OK);
     assert(
         _control_handle(&task, events, GUI_SURFACE_OP_REQUEST_CLOSE, NULL, 0, 0, &output, &size)
         == CORE_ERROR_PERMISSION_DENIED);
@@ -72,7 +72,7 @@ TEST("Surface creation, description and close")
         _control_handle(&task, root, GUI_SURFACE_OP_CREATE, &info, sizeof(info), 32, &output, &size)
         == CORE_OK);
     assert(
-        _open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_ERROR_NOT_FOUND);
+        _open_path(&task, "surface://0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_ERROR_NOT_FOUND);
     _destroy(&task);
 }
 
@@ -84,13 +84,13 @@ static void _check_spawned_surface(void *context)
     core_rsrc_handle_t handle;
     vm_run(_surface_parent);
     assert(
-        _open_path(task, "/surface/0", GUI_SURFACE_RIGHT_EDIT, &handle)
+        _open_path(task, "surface://0", GUI_SURFACE_RIGHT_EDIT, &handle)
         == CORE_ERROR_PERMISSION_DENIED);
     assert(
-        _open_path(task, "/task/self/resources/surface", GUI_SURFACE_RIGHT_EVENTS, &handle)
+        _open_path(task, "task://self/resources/surface", GUI_SURFACE_RIGHT_EVENTS, &handle)
         == CORE_ERROR_PERMISSION_DENIED);
     assert(
-        _open_path(task, "/task/self/resources/surface", GUI_SURFACE_RIGHT_EDIT, &handle)
+        _open_path(task, "task://self/resources/surface", GUI_SURFACE_RIGHT_EDIT, &handle)
         == CORE_OK);
 }
 
@@ -109,15 +109,15 @@ TEST("A surface survives its creator until the last holder exits")
     void *output;
 
     _init_task_with_tmpfs(program, sizeof(program), &task);
-    assert(_create_child(&task, "/file/system", CORE_RSRC_KIND_RESOURCE, "child.exe") == CORE_OK);
-    assert(_write_path(&task, "/file/system/child.exe", program, sizeof(program)) == CORE_OK);
-    assert(_open_path(&task, "/file/system/child.exe", CORE_FS_RIGHT_READ, &package) == CORE_OK);
+    assert(_create_child(&task, "file://system", CORE_RSRC_KIND_RESOURCE, "child.exe") == CORE_OK);
+    assert(_write_path(&task, "file://system/child.exe", program, sizeof(program)) == CORE_OK);
+    assert(_open_path(&task, "file://system/child.exe", CORE_FS_RIGHT_READ, &package) == CORE_OK);
     assert(gui_surface_mount(&task, 240, 160) == CORE_OK);
-    assert(_open_path(&task, "/surface", GUI_SURFACE_RIGHT_CREATE, &root) == CORE_OK);
+    assert(_open_path(&task, "surface://", GUI_SURFACE_RIGHT_CREATE, &root) == CORE_OK);
     assert(
         _control_handle(&task, root, GUI_SURFACE_OP_CREATE, &info, sizeof(info), 32, &output, &size)
         == CORE_OK);
-    assert(_open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_OK);
+    assert(_open_path(&task, "surface://0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_OK);
     _put_word(request, &offset, package);
     _put_word(request, &offset, 0);
     _put_word(request, &offset, 1);
@@ -131,7 +131,7 @@ TEST("A surface survives its creator until the last holder exits")
     assert(core_task_spawn_request(&task, request, sizeof(request), &child) == CORE_OK);
     _worker_start = NULL;
     assert(
-        _open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_ERROR_NOT_FOUND);
+        _open_path(&task, "surface://0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_ERROR_NOT_FOUND);
     _destroy(&task);
 }
 
@@ -162,7 +162,7 @@ TEST("Surface presentation and compositor close requests are visible to the owne
     _init_task(program, sizeof(program), &task);
     vm_task_t compositor = {.core = task.core};
     assert(gui_surface_mount(&task, 240, 160) == CORE_OK);
-    assert(_open_path(&task, "/surface", GUI_SURFACE_RIGHT_CREATE, &root) == CORE_OK);
+    assert(_open_path(&task, "surface://", GUI_SURFACE_RIGHT_CREATE, &root) == CORE_OK);
     for (unsigned i = 0; i < 2; ++i) {
         gui_surface_info_t create = {100, 60, i == 0 ? GUI_SURFACE_RESIZABLE : 0};
         assert(
@@ -174,33 +174,33 @@ TEST("Surface presentation and compositor close requests are visible to the owne
     gfx_rect_t viewport = {5, 25, 100, 60};
     gui_surface_present(task.core, 0, viewport, GUI_SURFACE_VISIBLE | GUI_SURFACE_FOCUSED);
     gui_surface_present(task.core, 1, viewport, GUI_SURFACE_VISIBLE);
-    gui_surface_info_t info = _describe_surface(&task, "/surface/0");
+    gui_surface_info_t info = _describe_surface(&task, "surface://0");
     assert(info.flags == (GUI_SURFACE_VISIBLE | GUI_SURFACE_FOCUSED | GUI_SURFACE_RESIZABLE));
 
     viewport.width = 120;
     gui_surface_present(task.core, 0, viewport, GUI_SURFACE_VISIBLE);
     gui_surface_present(task.core, 1, viewport, GUI_SURFACE_VISIBLE | GUI_SURFACE_FOCUSED);
-    info = _describe_surface(&task, "/surface/0");
+    info = _describe_surface(&task, "surface://0");
     assert(info.width == 120 && info.flags == (GUI_SURFACE_VISIBLE | GUI_SURFACE_RESIZABLE));
-    info = _describe_surface(&task, "/surface/1");
+    info = _describe_surface(&task, "surface://1");
     assert(info.width == 100 && info.flags == (GUI_SURFACE_VISIBLE | GUI_SURFACE_FOCUSED));
     gui_surface_present(task.core, 1, viewport, 0);
-    assert(_describe_surface(&task, "/surface/1").flags == 0);
+    assert(_describe_surface(&task, "surface://1").flags == 0);
 
-    assert(_open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_OK);
+    assert(_open_path(&task, "surface://0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_OK);
     gui_surface_request_close(&compositor, 0, 100);
     gui_surface_present(task.core, 0, viewport, GUI_SURFACE_VISIBLE | GUI_SURFACE_FOCUSED);
-    assert((_describe_surface(&task, "/surface/0").flags & GUI_SURFACE_CLOSE_REQUESTED) != 0);
+    assert((_describe_surface(&task, "surface://0").flags & GUI_SURFACE_CLOSE_REQUESTED) != 0);
     assert(
         _control_handle(&task, surface, GUI_SURFACE_OP_REQUEST_CLOSE, NULL, 0, 0, &output, &size)
         == CORE_OK);
     assert(
-        _open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_ERROR_NOT_FOUND);
+        _open_path(&task, "surface://0", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_ERROR_NOT_FOUND);
 
-    assert(_open_path(&task, "/surface/1", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_OK);
+    assert(_open_path(&task, "surface://1", GUI_SURFACE_RIGHT_EDIT, &surface) == CORE_OK);
     gui_surface_request_close(&compositor, 1, 200);
     gui_surface_expire(task.core, 201);
-    assert(_describe_surface(&task, "/surface/1").flags == GUI_SURFACE_CLOSE_REQUESTED);
+    assert(_describe_surface(&task, "surface://1").flags == GUI_SURFACE_CLOSE_REQUESTED);
     gui_surface_request_close(&compositor, 1, 10100);
     gui_surface_expire(task.core, 10100);
     assert(
@@ -250,12 +250,12 @@ TEST("A waiting surface read wakes for close state or destruction")
         const gui_surface_info_t info = {100, 60, 0};
         _init_task(program, sizeof(program), &task);
         assert(gui_surface_mount(&task, 240, 160) == CORE_OK);
-        assert(_open_path(&task, "/surface", GUI_SURFACE_RIGHT_CREATE, &root) == CORE_OK);
+        assert(_open_path(&task, "surface://", GUI_SURFACE_RIGHT_CREATE, &root) == CORE_OK);
         assert(
             _control_handle(&task, root, GUI_SURFACE_OP_CREATE, &info, sizeof(info), 32, &output, &size)
             == CORE_OK);
         assert(
-            _open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EVENTS, &_reading_handle) == CORE_OK);
+            _open_path(&task, "surface://0", GUI_SURFACE_RIGHT_EVENTS, &_reading_handle) == CORE_OK);
         assert(
             _control_handle(
                 &task,
@@ -320,11 +320,11 @@ static void _open_surface(vm_task_t *task, core_rsrc_handle_t *root, core_rsrc_h
     uint32_t size;
     _init_task(program, sizeof(program), task);
     assert(gui_surface_mount(task, 240, 160) == CORE_OK);
-    assert(_open_path(task, "/surface", GUI_SURFACE_RIGHT_CREATE, root) == CORE_OK);
+    assert(_open_path(task, "surface://", GUI_SURFACE_RIGHT_CREATE, root) == CORE_OK);
     assert(
         _control_handle(task, *root, GUI_SURFACE_OP_CREATE, &info, sizeof(info), 32, &output, &size)
         == CORE_OK);
-    assert(_open_path(task, "/surface/0", GUI_SURFACE_RIGHT_EVENTS, events) == CORE_OK);
+    assert(_open_path(task, "surface://0", GUI_SURFACE_RIGHT_EVENTS, events) == CORE_OK);
 }
 
 TEST("A submitted surface read parks its worker until an event or task exit")
@@ -373,10 +373,10 @@ TEST("Unmounting surfaces wakes readers and invalidates handles")
     assert(
         _control_handle(&task, root, GUI_SURFACE_OP_CREATE, &info, sizeof(info), 32, &output, &size)
         == CORE_ERROR_BAD_HANDLE);
-    assert(_open_path(&task, "/surface", GUI_SURFACE_RIGHT_CREATE, &root) == CORE_ERROR_NOT_FOUND);
+    assert(_open_path(&task, "surface://", GUI_SURFACE_RIGHT_CREATE, &root) == CORE_ERROR_NOT_FOUND);
     assert(gui_surface_mount(&task, 240, 160) == CORE_OK);
     assert(
-        _open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EVENTS, &events) == CORE_ERROR_NOT_FOUND);
+        _open_path(&task, "surface://0", GUI_SURFACE_RIGHT_EVENTS, &events) == CORE_ERROR_NOT_FOUND);
     _defer_workers = false;
     _destroy(&task);
 }
@@ -398,6 +398,6 @@ TEST("Surface changes wake the compositor until the next close deadline")
     assert(gui_surface_expire(task.core, 1600) == UINT64_MAX);
     assert(!_blocks(&task));
     assert(
-        _open_path(&task, "/surface/0", GUI_SURFACE_RIGHT_EVENTS, &events) == CORE_ERROR_NOT_FOUND);
+        _open_path(&task, "surface://0", GUI_SURFACE_RIGHT_EVENTS, &events) == CORE_ERROR_NOT_FOUND);
     _destroy(&task);
 }

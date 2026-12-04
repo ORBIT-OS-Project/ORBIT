@@ -54,11 +54,11 @@ TEST("Task arguments can be replaced")
 
     _init_task(program, sizeof(program), &task);
     assert(core_task_set_args(&task, args, 2) == CORE_OK);
-    assert(_describe_path(&task, "/task/self/args", &info) == CORE_OK);
+    assert(_describe_path(&task, "task://self/args", &info) == CORE_OK);
     assert(info.child_count == 2);
-    assert(_read_path(&task, "/task/self/args/0", buffer, sizeof(buffer), &size) == CORE_OK);
+    assert(_read_path(&task, "task://self/args/0", buffer, sizeof(buffer), &size) == CORE_OK);
     assert(size == 3 && memcmp(buffer, "one", 3) == 0);
-    assert(_read_path(&task, "/task/self/args/1", buffer, sizeof(buffer), &size) == CORE_OK);
+    assert(_read_path(&task, "task://self/args/1", buffer, sizeof(buffer), &size) == CORE_OK);
     assert(size == 3 && memcmp(buffer, "two", 3) == 0);
     _destroy(&task);
 }
@@ -103,14 +103,14 @@ TEST("REQUEST with zero rights reports INVALID_ARGUMENT")
     enum { MAIN = 14 };
     const uint32_t program[] = {
         PROGRAM_HEADER_CONSTANTS(MAIN, 20),
-        16u,
-        UTF8_WORD('/', 'f', 'i', 'l'),
-        UTF8_WORD('e', '/', 's', 'y'),
-        UTF8_WORD('s', 't', 'e', 'm'),
-        UTF8_WORD('/', 't', 'm', 'p'),
+        13u,
+        UTF8_WORD('f', 'i', 'l', 'e'),
+        UTF8_WORD(':', '/', '/', 's'),
+        UTF8_WORD('y', 's', 't', 'e'),
+        UTF8_WORD('m', 0, 0, 0),
         FUNCTION_HEADER(0, 14, 19, 0),
         INSTRUCTION2(VM_OPCODE_MOVIR, VM_CONST_BASE + 4u, 0),
-        INSTRUCTION2(VM_OPCODE_MOVIR, 16, 1),
+        INSTRUCTION2(VM_OPCODE_MOVIR, 13, 1),
         INSTRUCTION2(VM_OPCODE_MOVIR, 0, 4),
         INSTRUCTION2(VM_OPCODE_MOVIR, 1, 6),
         INSTRUCTION5(VM_OPCODE_REQUEST, 0, 4, 6, 8, 10),
@@ -180,11 +180,11 @@ TEST("Task arguments are private and readable")
     uint32_t size = 0;
 
     _init_task(program, sizeof(program), &task);
-    assert(_describe_path(&task, "/task/self/args", &info) == CORE_OK);
+    assert(_describe_path(&task, "task://self/args", &info) == CORE_OK);
     assert(info.child_count == 1);
-    assert(_read_path(&task, "/task/self/args/0", buffer, sizeof(buffer), &size) == CORE_OK);
+    assert(_read_path(&task, "task://self/args/0", buffer, sizeof(buffer), &size) == CORE_OK);
     assert(size == 4 && memcmp(buffer, "prog", 4) == 0);
-    (void) snprintf(path, sizeof(path), "/task/%u/args", task.id);
+    (void) snprintf(path, sizeof(path), "task://%u/args", task.id);
     assert(_describe_path(&task, path, &info) == CORE_ERROR_NOT_FOUND);
 
     _destroy(&task);
@@ -198,27 +198,28 @@ static void _check_spawned(void *context)
     uint8_t buffer[8];
     uint32_t size;
     char path[64];
-    assert(_describe_path(task, "/task/self/args", &info) == CORE_OK);
+    assert(_describe_path(task, "task://self/args", &info) == CORE_OK);
     assert(info.child_count == 3);
-    assert(_read_path(task, "/task/self/args/0", buffer, sizeof(buffer), &size) == CORE_OK);
+    assert(_read_path(task, "task://self/args/0", buffer, sizeof(buffer), &size) == CORE_OK);
     assert(size == 5 && memcmp(buffer, "child", 5) == 0);
-    assert(_read_path(task, "/task/self/args/1", buffer, sizeof(buffer), &size) == CORE_OK);
+    assert(_read_path(task, "task://self/args/1", buffer, sizeof(buffer), &size) == CORE_OK);
     assert(size == 3 && memcmp(buffer, "one", 3) == 0);
-    assert(_read_path(task, "/task/self/args/2", buffer, sizeof(buffer), &size) == CORE_OK);
+    assert(_read_path(task, "task://self/args/2", buffer, sizeof(buffer), &size) == CORE_OK);
     assert(size == 0);
-    (void) snprintf(path, sizeof(path), "/task/%u/args", task->id);
+    (void) snprintf(path, sizeof(path), "task://%u/args", task->id);
     assert(_describe_path(task, path, &info) == CORE_ERROR_NOT_FOUND);
-    assert(_describe_path(task, "/task/self/resources", &info) == CORE_OK);
+    assert(_describe_path(task, "task://self/resources", &info) == CORE_OK);
     assert(info.kind == CORE_RSRC_KIND_DIRECTORY && info.child_count == 2);
-    assert(_read_path(task, "/task/self/resources/data", buffer, sizeof(buffer), &size) == CORE_OK);
+    assert(_read_path(task, "task://self/resources/data", buffer, sizeof(buffer), &size) == CORE_OK);
     assert(size == 4 && memcmp(buffer, "data", 4) == 0);
     assert(
-        _read_path(task, "/task/self/resources/dir/data", buffer, sizeof(buffer), &size) == CORE_OK);
+        _read_path(task, "task://self/resources/dir/data", buffer, sizeof(buffer), &size)
+        == CORE_OK);
     assert(size == 5 && memcmp(buffer, "world", 5) == 0);
-    (void) snprintf(path, sizeof(path), "/task/%u/resources", task->id);
+    (void) snprintf(path, sizeof(path), "task://%u/resources", task->id);
     assert(_describe_path(task, path, &info) == CORE_ERROR_NOT_FOUND);
     assert(
-        _open_path(task, "/task/self/resources/data", CORE_FS_RIGHT_WRITE, &handle)
+        _open_path(task, "task://self/resources/data", CORE_FS_RIGHT_WRITE, &handle)
         == CORE_ERROR_PERMISSION_DENIED);
     assert(handle == CORE_RSRC_INVALID);
 }
@@ -243,20 +244,21 @@ TEST("SPAWN creates a task from a package handle")
     uint32_t i;
 
     _init_task_with_tmpfs(child_program, sizeof(child_program), &task);
-    assert(_create_child(&task, "/file/system", CORE_RSRC_KIND_RESOURCE, "child.exe") == CORE_OK);
+    assert(_create_child(&task, "file://system", CORE_RSRC_KIND_RESOURCE, "child.exe") == CORE_OK);
     assert(
-        _write_path(&task, "/file/system/child.exe", child_program, sizeof(child_program))
+        _write_path(&task, "file://system/child.exe", child_program, sizeof(child_program))
         == CORE_OK);
-    assert(_create_child(&task, "/file/system", CORE_RSRC_KIND_RESOURCE, "data") == CORE_OK);
-    assert(_write_path(&task, "/file/system/data", "data", 4) == CORE_OK);
+    assert(_create_child(&task, "file://system", CORE_RSRC_KIND_RESOURCE, "data") == CORE_OK);
+    assert(_write_path(&task, "file://system/data", "data", 4) == CORE_OK);
     assert(
-        _open_path(&task, "/file/system/child.exe", CORE_FS_RIGHT_READ, &package_handle) == CORE_OK);
-    assert(_open_path(&task, "/file/system/data", CORE_FS_RIGHT_READ, &resource_handle) == CORE_OK);
+        _open_path(&task, "file://system/child.exe", CORE_FS_RIGHT_READ, &package_handle)
+        == CORE_OK);
+    assert(_open_path(&task, "file://system/data", CORE_FS_RIGHT_READ, &resource_handle) == CORE_OK);
 
-    assert(_create_child(&task, "/file/system", CORE_RSRC_KIND_DIRECTORY, "dir") == CORE_OK);
-    assert(_create_child(&task, "/file/system/dir", CORE_RSRC_KIND_RESOURCE, "data") == CORE_OK);
-    assert(_write_path(&task, "/file/system/dir/data", "world", 5) == CORE_OK);
-    assert(_open_path(&task, "/file/system/dir", CORE_FS_RIGHT_READ, &directory_handle) == CORE_OK);
+    assert(_create_child(&task, "file://system", CORE_RSRC_KIND_DIRECTORY, "dir") == CORE_OK);
+    assert(_create_child(&task, "file://system/dir", CORE_RSRC_KIND_RESOURCE, "data") == CORE_OK);
+    assert(_write_path(&task, "file://system/dir/data", "world", 5) == CORE_OK);
+    assert(_open_path(&task, "file://system/dir", CORE_FS_RIGHT_READ, &directory_handle) == CORE_OK);
 
     _put_word(request, &offset, package_handle);
     _put_word(request, &offset, 3u);
@@ -318,16 +320,16 @@ TEST("SPAWN instruction creates a task")
     enum { MAIN = 16 };
     const uint32_t program[] = {
         PROGRAM_HEADER_CONSTANTS(MAIN, 28),
-        22u,
-        UTF8_WORD('/', 'f', 'i', 'l'),
-        UTF8_WORD('e', '/', 's', 'y'),
-        UTF8_WORD('s', 't', 'e', 'm'),
-        UTF8_WORD('/', 'c', 'h', 'i'),
-        UTF8_WORD('l', 'd', '.', 'e'),
-        UTF8_WORD('x', 'e', 0, 0),
+        23u,
+        UTF8_WORD('f', 'i', 'l', 'e'),
+        UTF8_WORD(':', '/', '/', 's'),
+        UTF8_WORD('y', 's', 't', 'e'),
+        UTF8_WORD('m', '/', 'c', 'h'),
+        UTF8_WORD('i', 'l', 'd', '.'),
+        UTF8_WORD('e', 'x', 'e', 0),
         FUNCTION_HEADER(0, 12, 49, 0),
         INSTRUCTION2(VM_OPCODE_MOVIR, VM_CONST_BASE + 4u, 0),
-        INSTRUCTION2(VM_OPCODE_MOVIR, 22, 1),
+        INSTRUCTION2(VM_OPCODE_MOVIR, 23, 1),
         INSTRUCTION2(VM_OPCODE_MOVIR, CORE_FS_RIGHT_READ, 4),
         INSTRUCTION4(VM_OPCODE_OPENS, 0, 4, 5, 6),
         INSTRUCTION2(VM_OPCODE_ALLOCI, 12, 8),
@@ -350,9 +352,9 @@ TEST("SPAWN instruction creates a task")
     vm_task_t task;
 
     _init_task_with_tmpfs(program, sizeof(program), &task);
-    assert(_create_child(&task, "/file/system", CORE_RSRC_KIND_RESOURCE, "child.exe") == CORE_OK);
+    assert(_create_child(&task, "file://system", CORE_RSRC_KIND_RESOURCE, "child.exe") == CORE_OK);
     assert(
-        _write_path(&task, "/file/system/child.exe", child_program, sizeof(child_program))
+        _write_path(&task, "file://system/child.exe", child_program, sizeof(child_program))
         == CORE_OK);
     vm_run(&task);
     assert(task.locals[5] == 0);

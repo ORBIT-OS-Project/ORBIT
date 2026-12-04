@@ -2,7 +2,7 @@
 
 #include <CORE/fs.h>
 
-static const char _arg_prefix[] = "/task/self/args/";
+static const char _arg_prefix[] = "task://self/args/";
 
 enum {
     ARG_PREFIX_SIZE = sizeof(_arg_prefix) - 1,

@@ -9,9 +9,9 @@
 .equ READ_OP, 1
 .equ WRITE_OP, 2
 
-.const serial_path "/device/serial"
-.const args_path "/task/self/args"
-.const arg_prefix "/task/self/args/"
+.const serial_path "device://serial"
+.const args_path "task://self/args"
+.const arg_prefix "task://self/args/"
 .const space "\0\0\0\0\0\0\0\0 "
 .const newline "\0\0\0\0\0\0\0\0\n"
 
@@ -53,18 +53,13 @@
     mov 48, r19
     add r20, r19, r22
     add r21, r19, r23
-    mov 16, r19
+    mov sizeof arg_prefix, r26
     je r20, 0, .one_digit
-    owatb r25, r19, r22
-    mov 17, r19
-    owatb r25, r19, r23
-    mov 18, r26
-    jit r19, .path_ready
+    owatb r25, r26, r22
+    inc r26
 .one_digit:
-    owatb r25, r19, r23
-    mov 17, r26
-
-.path_ready:
+    owatb r25, r26, r23
+    inc r26
     mov READ_RIGHT, r2
     opens r25, r2, r27, r4
     jne r4, 0, .next_arg

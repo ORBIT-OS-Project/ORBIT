@@ -246,6 +246,23 @@ static void _remove_job_locked(core_rsrc_worker_t *worker, core_rsrc_sub_t id)
     }
 }
 
+static size_t _path_root_size(const char *path)
+{
+    const char *separator = path == NULL ? NULL : strchr(path, ':');
+    if (separator == NULL || separator == path || strncmp(separator, "://", 3u) != 0
+        || strchr(path, '/') != separator + 1 || separator[3] == '/')
+        return 0;
+    return (size_t) (separator - path) + 3u;
+}
+
+static size_t _path_size(const char *path, size_t root_size)
+{
+    size_t size = strlen(path);
+    while (size > root_size && path[size - 1u] == '/')
+        size--;
+    return size;
+}
+
 static core_status_t _resolve_mount(
     core_t *core,
     vm_task_t *caller,
@@ -255,27 +272,25 @@ static core_status_t _resolve_mount(
     core_rsrc_kind_t *out_kind)
 {
     _core_rsrc_mount_t *mount, *best = NULL;
-    size_t path_size, best_size = 0;
+    size_t root_size = _path_root_size(path), path_size = _path_size(path, root_size);
+    size_t best_size = 0;
     core_status_t status;
     bool under = false;
-    path_size = strlen(path);
-    while (path_size > 1u && path[path_size - 1u] == '/')
-        path_size--;
     hal_lock_acquire(&_mount_lock);
     for (mount = core->rsrc_mounts; mount != NULL; mount = mount->next) {
         size_t size = strlen(mount->path);
         if (size > path_size) {
-            /* A mount strictly below the path turns it into a namespace directory. */
-            if (mount->path[path_size] == '/' && strncmp(mount->path, path, path_size) == 0)
+            if ((path_size == root_size || mount->path[path_size] == '/')
+                && strncmp(mount->path, path, path_size) == 0)
                 under = true;
         } else if (
             size > best_size && strncmp(mount->path, path, size) == 0
-            && (path[size] == '\0' || path[size] == '/')) {
+            && (size == root_size || path[size] == '\0' || path[size] == '/')) {
             best = mount;
             best_size = size;
         }
     }
-    if (best_size < path_size && (under || path_size == 1u))
+    if (best_size < path_size && under)
         best = &_namespace;
     else if (best != NULL)
         best->references++;
@@ -288,6 +303,8 @@ static core_status_t _resolve_mount(
     }
     if (best == NULL)
         return CORE_ERROR_NOT_FOUND;
+    if (best_size == root_size && path_size > root_size)
+        best_size--;
     status = best->ops.resolve(best->context, caller, path + best_size, out_resource, out_kind);
     if (status != CORE_OK)
         _release_mount(best);
@@ -319,12 +336,12 @@ core_status_t core_rsrc_share_info(
     uint32_t *rights,
     uint32_t *kind)
 {
-    size_t self_path_size = sizeof("/task/self") - 1u;
+    size_t self_path_size = sizeof("task://self") - 1u;
     core_handle_t *handle = _retain_handle(task->rsrc_worker, id);
     core_status_t status = CORE_ERROR_BAD_HANDLE;
     if (handle == NULL)
         return status;
-    if (strncmp(handle->path, "/task/self", self_path_size) != 0
+    if (strncmp(handle->path, "task://self", self_path_size) != 0
         || (handle->path[self_path_size] != '\0' && handle->path[self_path_size] != '/')) {
         size_t size = strlen(handle->path) + 1u;
         *out_path = mem_arena_alloc(arena, size);
@@ -707,13 +724,11 @@ core_status_t core_rsrc_mount(
     core_t *core, const char *path, const core_rsrc_ops_t *ops, void *context)
 {
     _core_rsrc_mount_t *mount;
-    size_t path_size;
-    if (core == NULL || ops == NULL || ops->resolve == NULL || path == NULL || path[0] != '/')
+    size_t root_size = _path_root_size(path), path_size;
+    if (core == NULL || ops == NULL || ops->resolve == NULL || root_size == 0)
         return CORE_ERROR_INVALID_ARGUMENT;
-    path_size = strlen(path);
-    while (path_size > 1u && path[path_size - 1u] == '/')
-        path_size--;
-    if (path_size == 1u || path_size > SIZE_MAX - sizeof(*mount) - 1u)
+    path_size = _path_size(path, root_size);
+    if (path_size > SIZE_MAX - sizeof(*mount) - 1u)
         return CORE_ERROR_INVALID_ARGUMENT;
     hal_lock_acquire(&_mount_lock);
     for (mount = core->rsrc_mounts; mount != NULL; mount = mount->next)
@@ -780,7 +795,7 @@ static core_status_t _validate_request(const core_rsrc_request_t *request)
     case CORE_RSRC_REQUEST:
     case CORE_RSRC_OPEN:
     case CORE_RSRC_DESCRIBE:
-        if (request->path == NULL || request->path[0] != '/'
+        if (_path_root_size(request->path) == 0
             || (request->op != CORE_RSRC_DESCRIBE && request->rights == 0))
             return CORE_ERROR_INVALID_ARGUMENT;
         break;

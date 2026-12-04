@@ -48,12 +48,12 @@ static void _open_test_surface(vm_task_t *task, core_rsrc_handle_t *edit, core_r
 
     _init_task(program, sizeof(program), task);
     assert(gui_surface_mount(task, 240, 160) == CORE_OK);
-    assert(_open_path(task, "/surface", GUI_SURFACE_RIGHT_CREATE, &root) == CORE_OK);
+    assert(_open_path(task, "surface://", GUI_SURFACE_RIGHT_CREATE, &root) == CORE_OK);
     assert(
         _control_handle(task, root, GUI_SURFACE_OP_CREATE, &info, sizeof(info), 32, &path, &size)
         == CORE_OK);
-    assert(_open_path(task, "/surface/0", GUI_SURFACE_RIGHT_EDIT, edit) == CORE_OK);
-    assert(_open_path(task, "/surface/0", GUI_SURFACE_RIGHT_EVENTS, events) == CORE_OK);
+    assert(_open_path(task, "surface://0", GUI_SURFACE_RIGHT_EDIT, edit) == CORE_OK);
+    assert(_open_path(task, "surface://0", GUI_SURFACE_RIGHT_EVENTS, events) == CORE_OK);
 }
 
 static core_status_t _edit_document(
