@@ -105,7 +105,7 @@ void *mem_arena_alloc(mem_arena_t *arena, size_t size)
     size_t start = block != NULL ? MEM_ALIGN_TO(block->used, MEM_ALIGNMENT) : 0, total;
     if (block == NULL || start > block->capacity || size > block->capacity - start) {
         if (size > ((size_t) -1) / 2u || (total = _power_of_two(_ARENA_HEADER + size)) == 0
-            || (block = mem_alloc(arena->parent, total)) == NULL)
+            || (block = arena->parent.proc(arena->parent.data, MEM_ALLOC, NULL, 0, total)) == NULL)
             return NULL;
         block->prev = arena->tail;
         block->capacity = total - _ARENA_HEADER;
@@ -144,10 +144,10 @@ mem_arena_temp_t mem_arena_temp_begin(mem_arena_t *arena)
 void mem_arena_temp_end(mem_arena_temp_t temp)
 {
     mem_arena_t *arena = temp.arena;
-    while (arena->tail != temp.tail)
+    while (arena->tail != temp.tail && (temp.tail != NULL || arena->tail->prev != NULL))
         _arena_drop(arena);
     if (arena->tail != NULL)
-        arena->tail->used = temp.used;
+        arena->tail->used = temp.tail != NULL ? temp.used : 0;
 }
 
 void mem_pool_init(mem_pool_t *pool, mem_allocator_t parent, size_t chunk_size)

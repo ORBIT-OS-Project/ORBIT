@@ -260,7 +260,8 @@ bool vm_init_task_from_memory(
         return false;
     memset(task, 0, sizeof(*task));
     task->core = core;
-    task->heap_free = UINT32_MAX;
+    for (uint32_t bin = 0; bin < VM_HEAP_BINS; bin++)
+        task->heap_free[bin] = UINT32_MAX;
     mem_arena_init(&task->arena, core->allocator);
     hal_lock_acquire(&_task_lock);
     record = mem_pool_alloc(&core->task_records);

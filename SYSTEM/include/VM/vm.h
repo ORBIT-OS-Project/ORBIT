@@ -243,6 +243,8 @@ typedef struct
 
 #define VM_INLINE static __inline__ __attribute__((always_inline))
 
+#define VM_HEAP_BINS 64u
+
 /*
  * https://gcc.gnu.org/projects/tree-ssa/vectorization.html
  */
@@ -278,8 +280,8 @@ struct _vm_task
     uint32_t *stack;
     uint32_t *locals;
     uint32_t *globals;
-    uint8_t **heap_pages;
-    uint32_t heap_page_capacity;
+    uint8_t *heap;
+    uint32_t heap_capacity;
     uint8_t *marks;
     vm_frame_t *frames;
     vm_frame_t *frame_top;
@@ -288,7 +290,8 @@ struct _vm_task
     uint32_t stack_top;
     uint32_t frame_pointer;
     uint32_t heap_size;
-    uint32_t heap_free;
+    uint32_t heap_free[VM_HEAP_BINS];
+    uint64_t heap_bins;
     uint32_t current_function;
     uint32_t globals_size;
     uint32_t current_instruction;

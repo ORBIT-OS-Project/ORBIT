@@ -7,8 +7,7 @@
 static uint8_t *_heap_bytes(vm_task_t *task, uint32_t address)
 {
     assert(address >= VM_HEAP_BASE && address - VM_HEAP_BASE < task->heap_size);
-    uint32_t offset = address - VM_HEAP_BASE;
-    return task->heap_pages[offset / MEM_PAGE_SIZE] + offset % MEM_PAGE_SIZE;
+    return task->heap + (address - VM_HEAP_BASE);
 }
 
 TEST("ALLOCI returns a zeroed heap pointer")
