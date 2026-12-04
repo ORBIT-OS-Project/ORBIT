@@ -227,10 +227,11 @@ static int _show_status(uint32_t surface, const char *text, uint32_t size)
 
 #define SHOW_STATUS(surface, text) _show_status(surface, text, UI_TEXT_SIZE(text))
 
-static int _submit(uint32_t surface, uint32_t *text_buffer)
+static int _submit(uint32_t surface)
 {
+    static uint32_t _text_buffer[TEXT_CAPACITY / sizeof(uint32_t)];
     uint32_t size;
-    int status = _get_value(surface, NAME_INPUT, text_buffer, TEXT_CAPACITY, &size);
+    int status = _get_value(surface, NAME_INPUT, _text_buffer, sizeof(_text_buffer), &size);
     if (status)
         return status;
     if (!size)
@@ -261,7 +262,6 @@ static int _run_demo(uint32_t surface)
 
     uint32_t *replace = (uint32_t *) &_document + 1;
     *replace = OGD_ANONYMOUS;
-    uint32_t text_buffer[TEXT_CAPACITY / sizeof(uint32_t)];
 
     for (;;) {
         uint32_t event[UI_EVENT_WORDS];
@@ -283,7 +283,7 @@ static int _run_demo(uint32_t surface)
                 status = _refresh_meter(surface);
         } else if (type == OGD_EVENT_ACTIVATE) {
             if (id == SUBMIT || id == NAME_INPUT)
-                status = _submit(surface, text_buffer);
+                status = _submit(surface);
             else if (id == RESET)
                 status = _ui_edit(
                     surface, GUI_SURFACE_OP_REPLACE, replace, sizeof(_document) - sizeof(*replace));
