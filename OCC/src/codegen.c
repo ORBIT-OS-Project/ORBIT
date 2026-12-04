@@ -147,11 +147,134 @@ static int _object_words(type_t *ty)
     return MAX(1, (ty->size / WORD_BYTES) + (ty->size % WORD_BYTES != 0));
 }
 
+static node_t *_register_source(node_t *node)
+{
+    while (node->kind == NODE_CAST && _is_scalar(node->ty) && node->ty->size >= WORD_BYTES
+           && _is_scalar(node->lhs->ty) && node->lhs->ty->size >= WORD_BYTES
+           && _words(node->ty) == _words(node->lhs->ty))
+        node = node->lhs;
+    return node;
+}
+
+static int _local_register(node_t *node)
+{
+    node = _register_source(node);
+    if (node->kind == NODE_VAR && node->var->is_local && _is_scalar(node->ty)
+        && node->ty->size >= WORD_BYTES)
+        return node->var->offset;
+    return -1;
+}
+
+static node_t *_low_word_source(node_t *node)
+{
+    while (node->kind == NODE_CAST && _is_scalar(node->ty) && node->ty->size >= WORD_BYTES
+           && _is_scalar(node->lhs->ty) && node->lhs->ty->size >= WORD_BYTES)
+        node = node->lhs;
+    return node;
+}
+
+static int _pointer_offset(codegen_t *gen, node_t *node, int dst)
+{
+    node = _low_word_source(node);
+    if (node->kind == NODE_MUL) {
+        node_t *scale = _low_word_source(node->rhs);
+        if (scale->kind == NODE_NUM) {
+            node_t *index = _low_word_source(node->lhs);
+            int reg = _local_register(index);
+            if (reg < 0) {
+                reg = dst;
+                _expr(gen, index, reg);
+            }
+            if ((uint32_t) scale->val == 1u)
+                return reg;
+            _reserve(gen, dst + 1);
+            _imm(gen, (uint32_t) scale->val, dst + 1);
+            _binary(gen, VM_OPCODE_MUL, reg, dst + 1, dst);
+            return dst;
+        }
+    }
+    int reg = _local_register(node);
+    if (reg >= 0)
+        return reg;
+    _expr(gen, node, dst);
+    return dst;
+}
+
 static void _truth(codegen_t *gen, node_t *node, int reg)
 {
     _expr(gen, node, reg);
     if (_words(node->ty) == 2)
         _binary(gen, VM_OPCODE_OR, reg, reg + 1, reg);
+}
+
+static void _condition(codegen_t *gen, node_t *node, int tmp, bool when_true, label_t *target)
+{
+    if (node->kind == NODE_NOT) {
+        _condition(gen, node->lhs, tmp, !when_true, target);
+        return;
+    }
+    if (node->kind == NODE_LOGAND || node->kind == NODE_LOGOR) {
+        bool short_value = node->kind == NODE_LOGOR;
+        label_t *skip = short_value == when_true ? target : _label(gen);
+        _condition(gen, node->lhs, tmp, short_value, skip);
+        _condition(gen, node->rhs, tmp, when_true, target);
+        if (skip != target)
+            _place(gen, skip);
+        return;
+    }
+    bool equal = node->kind == NODE_EQ || node->kind == NODE_NE;
+    if ((!equal && node->kind != NODE_LT && node->kind != NODE_LE) || !_is_scalar(node->lhs->ty)
+        || !_is_scalar(node->rhs->ty) || _words(node->lhs->ty) != 1 || _words(node->rhs->ty) != 1) {
+        _truth(gen, node, tmp);
+        _branch(gen, tmp, when_true, target);
+        return;
+    }
+
+    node_t *right_source = _register_source(node->rhs);
+    bool immediate = right_source->kind == NODE_NUM;
+    bool unsigned_cmp = node->lhs->ty->is_unsigned;
+    int left = _local_register(node->lhs);
+    int right_reg = _local_register(node->rhs);
+    if (left < 0 || (!immediate && right_reg < 0)) {
+        _expr(gen, node->lhs, tmp);
+        left = tmp;
+    }
+    uint32_t right;
+    if (immediate)
+        right = (uint32_t) right_source->val;
+    else {
+        if (right_reg < 0) {
+            right_reg = tmp + 1;
+            _expr(gen, node->rhs, right_reg);
+        }
+        right = (uint32_t) right_reg;
+    }
+
+    uint32_t opcode;
+    if (equal) {
+        bool match = (node->kind == NODE_EQ) == when_true;
+        opcode = immediate ? (match ? VM_OPCODE_JERI : VM_OPCODE_JNERI)
+                           : (match ? VM_OPCODE_JERR : VM_OPCODE_JNERR);
+    } else {
+        bool strict = node->kind == NODE_LT;
+        if (!immediate && !when_true) {
+            uint32_t swap = right;
+            right = (uint32_t) left;
+            left = (int) swap;
+            strict = !strict;
+        }
+        if (!immediate)
+            opcode = strict ? (unsigned_cmp ? VM_OPCODE_JLTURR : VM_OPCODE_JLTRR)
+                            : (unsigned_cmp ? VM_OPCODE_JLEURR : VM_OPCODE_JLERR);
+        else if (when_true)
+            opcode = strict ? (unsigned_cmp ? VM_OPCODE_JLTURI : VM_OPCODE_JLTRI)
+                            : (unsigned_cmp ? VM_OPCODE_JLEURI : VM_OPCODE_JLERI);
+        else
+            opcode = strict ? (unsigned_cmp ? VM_OPCODE_JGEURI : VM_OPCODE_JGERI)
+                            : (unsigned_cmp ? VM_OPCODE_JGTURI : VM_OPCODE_JGTRI);
+    }
+    _unary(gen, opcode, (uint32_t) left, right);
+    _branch_target(gen, target);
 }
 
 static void _cast_integer(codegen_t *gen, type_t *from, type_t *to, int dst)
@@ -236,11 +359,23 @@ static void _address(codegen_t *gen, node_t *node, int dst)
     }
 }
 
-static void _load(codegen_t *gen, type_t *ty, int dst)
+static int _memory_offset(codegen_t *gen, node_t *node, int base, int offset)
 {
-    int offset = dst + _words(ty);
+    if (node->ty->size != 2 && node->kind == NODE_DEREF && node->lhs->kind == NODE_ADD
+        && node->lhs->ty->kind == TYPE_PTR) {
+        _expr(gen, node->lhs->lhs, base);
+        return _pointer_offset(gen, node->lhs->rhs, offset);
+    }
+    _address(gen, node, base);
     _reserve(gen, offset);
     _imm(gen, 0, offset);
+    return offset;
+}
+
+static void _load(codegen_t *gen, node_t *node, int dst)
+{
+    type_t *ty = node->ty;
+    int offset = _memory_offset(gen, node, dst, dst + _words(ty));
     switch (ty->size) {
     case 1:
         _binary(gen, VM_OPCODE_ORATB, dst, offset, dst);
@@ -266,16 +401,14 @@ static void _load(codegen_t *gen, type_t *ty, int dst)
     default:
         UNREACHABLE();
     }
-    if (ty->size < WORD_BYTES)
+    if (ty->kind == TYPE_BOOL || (ty->size < WORD_BYTES && !ty->is_unsigned))
         _cast_integer(gen, ty, ty, dst);
 }
 
-static void _store(codegen_t *gen, type_t *ty, int addr, int src)
+static void _store(codegen_t *gen, node_t *node, int addr, int src)
 {
-    int offset = addr + 1;
-    _reserve(gen, offset);
-    _imm(gen, 0, offset);
-    switch (ty->size) {
+    int offset = _memory_offset(gen, node, addr, addr + 1);
+    switch (node->ty->size) {
     case 1:
         _binary(gen, VM_OPCODE_OWATB, addr, offset, src);
         return;
@@ -369,35 +502,58 @@ static uint32_t _binary_opcode(node_t *node, int words)
     }
 }
 
-static void _binary_expr(codegen_t *gen, node_t *node, int dst)
+static void _binary_expr(codegen_t *gen, node_t *node, int tmp, int dst)
 {
     int words = _words(node->lhs->ty);
-    int rhs = dst + words;
-    _expr(gen, node->lhs, dst);
-    _expr(gen, node->rhs, rhs);
-
+    int rhs = tmp + words;
     uint32_t op = _binary_opcode(node, words);
-    if (node->kind == NODE_SHR && !node->lhs->ty->is_unsigned) {
+    if (node->ty->kind == TYPE_PTR && (node->kind == NODE_ADD || node->kind == NODE_SUB)) {
+        _expr(gen, node->lhs, tmp);
+        rhs = _pointer_offset(gen, node->rhs, rhs);
+        _binary(gen, op, tmp, rhs, dst);
+        return;
+    }
+
+    bool signed_shift = node->kind == NODE_SHR && !node->lhs->ty->is_unsigned;
+    bool wide_compare = words == 2 && (node->kind == NODE_EQ || node->kind == NODE_NE);
+    if (!signed_shift && !wide_compare) {
+        int left = _local_register(node->lhs);
+        int right = _local_register(node->rhs);
+        if (left < 0 || (right < 0 && _register_source(node->rhs)->kind != NODE_NUM)) {
+            _expr(gen, node->lhs, tmp);
+            left = tmp;
+        }
+        if (right < 0) {
+            _expr(gen, node->rhs, rhs);
+            right = rhs;
+        }
+        _binary(gen, op, left, right, dst);
+        return;
+    }
+
+    _expr(gen, node->lhs, tmp);
+    _expr(gen, node->rhs, rhs);
+    if (signed_shift) {
         int sign = rhs + 1;
         int zero = sign + 1;
         uint32_t xor = words == 2 ? VM_OPCODE_XORL : VM_OPCODE_XOR;
         _reserve(gen, zero);
         _imm(gen, 0, zero);
-        _binary(gen, VM_OPCODE_LTI, dst + words - 1, zero, sign);
+        _binary(gen, VM_OPCODE_LTI, tmp + words - 1, zero, sign);
         _binary(gen, VM_OPCODE_SUB, zero, sign, sign);
         if (words == 2)
             _move(gen, sign, zero, 1);
-        _binary(gen, xor, dst, sign, dst);
-        _binary(gen, op, dst, rhs, dst);
-        _binary(gen, xor, dst, sign, dst);
+        _binary(gen, xor, tmp, sign, tmp);
+        _binary(gen, op, tmp, rhs, tmp);
+        _binary(gen, xor, tmp, sign, dst);
         return;
     }
-    if (words == 2 && (node->kind == NODE_EQ || node->kind == NODE_NE)) {
-        _binary(gen, VM_OPCODE_XORL, dst, rhs, dst);
-        _binary(gen, VM_OPCODE_OR, dst, dst + 1, dst);
+    if (wide_compare) {
+        _binary(gen, VM_OPCODE_XORL, tmp, rhs, tmp);
+        _binary(gen, VM_OPCODE_OR, tmp, tmp + 1, tmp);
         _imm(gen, 0, rhs);
     }
-    _binary(gen, op, dst, rhs, dst);
+    _binary(gen, op, tmp, rhs, dst);
 }
 
 static void _call(codegen_t *gen, node_t *node, int dst)
@@ -445,9 +601,10 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
         return;
     case NODE_VAR:
         if (node->ty->kind == TYPE_ARRAY || !node->var->is_local) {
-            _address(gen, node, dst);
-            if (node->ty->kind != TYPE_ARRAY)
-                _load(gen, node->ty, dst);
+            if (node->ty->kind == TYPE_ARRAY)
+                _address(gen, node, dst);
+            else
+                _load(gen, node, dst);
         } else {
             _move(gen, node->var->offset, dst, words);
             if (node->ty->size < WORD_BYTES)
@@ -458,9 +615,10 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
         _address(gen, node->lhs, dst);
         return;
     case NODE_DEREF:
-        _address(gen, node, dst);
-        if (node->ty->kind != TYPE_ARRAY)
-            _load(gen, node->ty, dst);
+        if (node->ty->kind == TYPE_ARRAY)
+            _address(gen, node, dst);
+        else
+            _load(gen, node, dst);
         return;
     case NODE_MEMZERO:
         _zero_local(gen, node->var, dst);
@@ -471,8 +629,7 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
             _move(gen, dst, node->lhs->var->offset, words);
         } else {
             int addr = dst + words;
-            _address(gen, node->lhs, addr);
-            _store(gen, node->ty, addr, dst);
+            _store(gen, node->lhs, addr, dst);
         }
         return;
     case NODE_CAST:
@@ -508,10 +665,8 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
         bool is_or = node->kind == NODE_LOGOR;
         label_t *short_circuit = _label(gen);
         label_t *end = _label(gen);
-        _truth(gen, node->lhs, dst);
-        _branch(gen, dst, is_or, short_circuit);
-        _truth(gen, node->rhs, dst);
-        _branch(gen, dst, is_or, short_circuit);
+        _condition(gen, node->lhs, dst, is_or, short_circuit);
+        _condition(gen, node->rhs, dst, is_or, short_circuit);
         _imm(gen, !is_or, dst);
         _jump(gen, end);
         _place(gen, short_circuit);
@@ -522,8 +677,7 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
     case NODE_COND: {
         label_t *otherwise = _label(gen);
         label_t *end = _label(gen);
-        _truth(gen, node->cond, dst);
-        _branch(gen, dst, false, otherwise);
+        _condition(gen, node->cond, dst, false, otherwise);
         _expr(gen, node->then, dst);
         _jump(gen, end);
         _place(gen, otherwise);
@@ -545,7 +699,7 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
     case NODE_NE:
     case NODE_LT:
     case NODE_LE:
-        _binary_expr(gen, node, dst);
+        _binary_expr(gen, node, dst, dst);
         return;
     default:
         error_tok(node->tok, "unsupported expression for ORBIT code generation");
@@ -653,6 +807,58 @@ static void _emit_asm(codegen_t *gen, node_t *node)
     }
 }
 
+static void _discard_expression(codegen_t *gen, node_t *node, int tmp)
+{
+    if (node->kind == NODE_CAST && (node->ty->kind == TYPE_VOID || _is_scalar(node->ty))
+        && _is_scalar(node->lhs->ty)) {
+        _discard_expression(gen, node->lhs, tmp);
+        return;
+    }
+    if ((node->kind == NODE_ADD || node->kind == NODE_SUB) && _is_scalar(node->ty)
+        && _is_scalar(node->rhs->ty) && _register_source(node->rhs)->kind == NODE_NUM) {
+        _discard_expression(gen, node->lhs, tmp);
+        return;
+    }
+    if (node->kind == NODE_ASSIGN) {
+        int dst = node->lhs->kind == NODE_VAR ? _local_register(node->lhs) : -1;
+        node_t *rhs = _register_source(node->rhs);
+        if (dst >= 0) {
+            int src = _local_register(rhs);
+            if (src >= 0) {
+                _move(gen, src, dst, _words(node->ty));
+                return;
+            }
+            if (rhs->kind == NODE_NUM) {
+                _constant(gen, rhs->val, dst, _words(node->ty));
+                return;
+            }
+            if (rhs->kind == NODE_ADD || rhs->kind == NODE_SUB) {
+                node_t *step = _register_source(rhs->rhs);
+                if (is_integer(node->ty) && _local_register(rhs->lhs) == dst
+                    && step->kind == NODE_NUM && (step->val == 1 || step->val == -1)) {
+                    bool increment = (rhs->kind == NODE_ADD) == (step->val == 1);
+                    if (_words(node->ty) == 2)
+                        _word(gen, increment ? VM_OPCODE_INCL : VM_OPCODE_DECL);
+                    else
+                        _word(gen, increment ? VM_OPCODE_INC : VM_OPCODE_DEC);
+                    _word(gen, dst);
+                } else {
+                    _binary_expr(gen, rhs, tmp, dst);
+                }
+                return;
+            }
+        }
+        if ((node->lhs->kind != NODE_VAR || !node->lhs->var->is_local) && is_integer(node->ty)
+            && node->ty->kind != TYPE_BOOL && node->ty->size < WORD_BYTES && rhs->kind == NODE_CAST
+            && _is_scalar(rhs->lhs->ty)) {
+            _expr(gen, rhs->lhs, tmp);
+            _store(gen, node->lhs, tmp + 1, tmp);
+            return;
+        }
+    }
+    _expr(gen, node, tmp);
+}
+
 static void _stmt(codegen_t *gen, node_t *node)
 {
     int tmp = gen->first_temp;
@@ -665,7 +871,7 @@ static void _stmt(codegen_t *gen, node_t *node)
         _emit_asm(gen, node);
         return;
     case NODE_EXPR_STMT:
-        _expr(gen, node->lhs, tmp);
+        _discard_expression(gen, node->lhs, tmp);
         return;
     case NODE_RETURN:
         if (node->lhs) {
@@ -678,8 +884,7 @@ static void _stmt(codegen_t *gen, node_t *node)
     case NODE_IF: {
         label_t *otherwise = _label(gen);
         label_t *end = node->els ? _label(gen) : otherwise;
-        _truth(gen, node->cond, tmp);
-        _branch(gen, tmp, false, otherwise);
+        _condition(gen, node->cond, tmp, false, otherwise);
         _stmt(gen, node->then);
         if (node->els) {
             _jump(gen, end);
@@ -696,21 +901,20 @@ static void _stmt(codegen_t *gen, node_t *node)
         label_t *end = _source_label(gen, node->brk_label);
         if (node->init)
             _stmt(gen, node->init);
+        label_t *condition = node->kind == NODE_FOR && node->cond ? _label(gen) : NULL;
+        if (condition != NULL)
+            _jump(gen, condition);
         _place(gen, start);
-        if (node->kind == NODE_FOR && node->cond) {
-            _truth(gen, node->cond, tmp);
-            _branch(gen, tmp, false, end);
-        }
         _stmt(gen, node->then);
         _place(gen, cont);
         if (node->inc)
-            _expr(gen, node->inc, tmp);
-        if (node->kind == NODE_DO) {
-            _truth(gen, node->cond, tmp);
-            _branch(gen, tmp, true, start);
-        } else {
+            _discard_expression(gen, node->inc, tmp);
+        if (condition != NULL)
+            _place(gen, condition);
+        if (node->cond)
+            _condition(gen, node->cond, tmp, true, start);
+        else
             _jump(gen, start);
-        }
         _place(gen, end);
         return;
     }

@@ -2011,6 +2011,9 @@ static node_t *_to_assign(node_t *binary)
         return node;
     }
 
+    if (binary->lhs->kind == NODE_VAR && binary->lhs->var->is_local)
+        return _new_binary(NODE_ASSIGN, binary->lhs, binary, tok);
+
     obj_t *var = _new_lvar("", pointer_to(binary->lhs->ty));
 
     node_t *expr1 = _new_binary(
