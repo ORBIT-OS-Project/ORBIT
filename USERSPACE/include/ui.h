@@ -8,10 +8,9 @@
 #define UI_TEXT_SIZE(text) (sizeof(text) - 1)
 #define UI_PAD(size) (((size) + 3u) & ~3u)
 
-#define UI_PERCENT {OGD_SEMANTIC_SIZE_PERCENTAGE, 100, 0}
-#define UI_CHILDREN {OGD_SEMANTIC_SIZE_CHILDREN_SUM, 0, 100}
-#define UI_TEXT(strictness) {OGD_SEMANTIC_SIZE_TEXT, 0, strictness}
-#define UI_FIXED(value) {OGD_SEMANTIC_SIZE_FIXED, value, 100}
+#define UI_PERCENT {OGD_SEMANTIC_SIZE_PERCENTAGE, 100}
+#define UI_AUTO {OGD_SEMANTIC_SIZE_AUTO, 0}
+#define UI_FIXED(value) {OGD_SEMANTIC_SIZE_FIXED, value}
 
 #define UI_NODE(kind, node_id, node_flags, children, node_width, node_height, inset, border, size) \
     { \
@@ -91,6 +90,33 @@ static inline int _ui_control(
     return -1;
 }
 
+static inline int _ui_control_async(
+    uint32_t handle, uint32_t op, const void *input, uint32_t input_size, uint32_t *sub)
+{
+    asm("control r0, r1, r2, r5, r6\n"
+        "mov 0, r7\n"
+        "owat r4, r7, r5\n"
+        "mov r6, r0\n"
+        "ret");
+    return -1;
+}
+
+static inline int _ui_wait(const uint32_t *subs, uint32_t count, uint32_t wait_all, int32_t *statuses)
+{
+    asm("wait r0, r1, r2, r3, r0\nret");
+    return -1;
+}
+
+static inline int _ui_result(uint32_t sub, void *output, uint32_t capacity, uint32_t *written)
+{
+    asm("result r0, r1, r4\n"
+        "mov 0, r5\n"
+        "owat r3, r5, r2\n"
+        "mov r4, r0\n"
+        "ret");
+    return -1;
+}
+
 static inline void _ui_close_handle(uint32_t handle)
 {
     asm("closes r0, r0\nret");
@@ -131,6 +157,25 @@ static inline int _ui_close_surface(uint32_t surface)
 {
     uint32_t ignored;
     return _ui_edit(surface, GUI_SURFACE_OP_REQUEST_CLOSE, &ignored, 0);
+}
+
+static inline int _ui_draw(uint32_t surface, const void *commands, uint32_t size)
+{
+    return _ui_edit(surface, GUI_SURFACE_OP_DRAW, commands, size);
+}
+
+static inline int _ui_create_image(
+    uint32_t surface, const void *input, uint32_t size, uint32_t *image_id)
+{
+    uint32_t written;
+    int status = _ui_control(
+        surface, GUI_SURFACE_OP_CREATE_IMAGE, input, size, image_id, sizeof(*image_id), &written);
+    return status ? status : written == sizeof(*image_id) ? 0 : -1;
+}
+
+static inline int _ui_destroy_image(uint32_t surface, uint32_t image_id)
+{
+    return _ui_edit(surface, GUI_SURFACE_OP_DESTROY_IMAGE, &image_id, sizeof(image_id));
 }
 
 #endif

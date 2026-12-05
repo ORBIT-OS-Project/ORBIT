@@ -12,7 +12,7 @@ typedef struct
 {
     uint32_t attach[2];
     ogd_tree_t tree;
-    UI_DATA_LABEL_RECORD(ogd_container_data_t, TITLE) root;
+    UI_DATA_LABEL_RECORD(ogd_layout_data_t, TITLE) root;
     UI_DATA_RECORD(ogd_layout_data_t) column;
     UI_LABEL_RECORD(TITLE) title;
     UI_LABEL_RECORD(ABOUT_TEXT) text;
@@ -23,28 +23,69 @@ static const about_document_t _document = {
     .attach = {OGD_ANONYMOUS, OGD_APPEND},
     .tree = {OGD_MAGIC, 5},
     .root = {
-        .node = UI_NODE(OGD_NODE_CONTAINER, OGD_ANONYMOUS, OGD_NODE_FLAG_SCROLLABLE, 1,
-                        UI_PERCENT, UI_PERCENT, 0, 0, UI_TEXT_SIZE(TITLE)),
-        .data = {OGD_ALIGNMENT_CENTER},
+        .node = UI_NODE(
+            OGD_NODE_BOX,
+            OGD_ANONYMOUS,
+            OGD_NODE_FLAG_VERTICAL | OGD_NODE_FLAG_SCROLLABLE,
+            1,
+            UI_PERCENT,
+            UI_PERCENT,
+            0,
+            0,
+            UI_TEXT_SIZE(TITLE)),
+        .data = {0, OGD_ALIGNMENT_CENTER},
         .label = TITLE,
     },
     .column = {
-        .node = UI_NODE(OGD_NODE_COLUMN, OGD_ANONYMOUS, 0, 3, UI_PERCENT, UI_CHILDREN, 12, 0, 0),
+        .node = UI_NODE(
+            OGD_NODE_BOX,
+            OGD_ANONYMOUS,
+            OGD_NODE_FLAG_VERTICAL,
+            3,
+            UI_PERCENT,
+            UI_AUTO,
+            12,
+            0,
+            0),
         .data = {10, OGD_ALIGNMENT_CENTER},
     },
     .title = {
-        .node = UI_NODE(OGD_NODE_TEXT, OGD_ANONYMOUS, OGD_NODE_FLAG_WRAP | OGD_NODE_FLAG_CENTER_TEXT, 0,
-                        UI_TEXT(0), UI_TEXT(0), 0, 0, UI_TEXT_SIZE(TITLE)),
+        .node = UI_NODE(
+            OGD_NODE_TEXT,
+            OGD_ANONYMOUS,
+            OGD_NODE_FLAG_WRAP | OGD_NODE_FLAG_CENTER_TEXT,
+            0,
+            UI_AUTO,
+            UI_AUTO,
+            0,
+            0,
+            UI_TEXT_SIZE(TITLE)),
         .label = TITLE,
     },
     .text = {
-        .node = UI_NODE(OGD_NODE_TEXT, OGD_ANONYMOUS, OGD_NODE_FLAG_WRAP, 0,
-                        UI_TEXT(0), UI_TEXT(0), 0, 0, UI_TEXT_SIZE(ABOUT_TEXT)),
+        .node = UI_NODE(
+            OGD_NODE_TEXT,
+            OGD_ANONYMOUS,
+            OGD_NODE_FLAG_WRAP,
+            0,
+            UI_AUTO,
+            UI_AUTO,
+            0,
+            0,
+            UI_TEXT_SIZE(ABOUT_TEXT)),
         .label = ABOUT_TEXT,
     },
     .close = {
-        .node = UI_NODE(OGD_NODE_BUTTON, CLOSE_BUTTON, 0, 0,
-                        UI_TEXT(0), UI_TEXT(100), 4, 1, UI_TEXT_SIZE(CLOSE_TEXT)),
+        .node = UI_NODE(
+            OGD_NODE_BUTTON,
+            CLOSE_BUTTON,
+            0,
+            0,
+            UI_AUTO,
+            UI_AUTO,
+            4,
+            1,
+            UI_TEXT_SIZE(CLOSE_TEXT)),
         .label = CLOSE_TEXT,
     },
 };
