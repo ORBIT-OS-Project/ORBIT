@@ -375,6 +375,7 @@ void gui_draw_label(
     gfx_framebuffer_t *fb, int x, int y, int width, const char *label, gfx_color_t color);
 
 int gui_menu_item_at(const gfx_rect_t *rect, int x, int y);
+size_t gui_menu_popup_rects(const _desktop_t *desktop, gfx_rect_t out[2]);
 void gui_menu_draw_popup(
     gfx_framebuffer_t *fb, const gfx_rect_t *rect, const char *const *items, int hovered);
 void gui_menu_draw_bar(_desktop_t *desktop);

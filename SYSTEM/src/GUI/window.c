@@ -1196,10 +1196,12 @@ void gui_window_present(_desktop_t *desktop)
         if (top_bar > 0 && occluder_count < sizeof(occluders) / sizeof(occluders[0]))
             occluders[occluder_count++]
                 = _scale_rect((gfx_rect_t){0, 0, desktop->screen.ui_width, top_bar}, scale);
-        if (desktop->open_menu != MENUBAR_MENU_NONE
-            && occluder_count < sizeof(occluders) / sizeof(occluders[0]))
-            occluders[occluder_count++] = (gfx_rect_t){
-                0, 0, (int) desktop->screen.display.width, (int) desktop->screen.display.height};
+        gfx_rect_t menu_rects[2];
+        size_t menu_count = gui_menu_popup_rects(desktop, menu_rects);
+        for (size_t m = 0;
+             m < menu_count && occluder_count < sizeof(occluders) / sizeof(occluders[0]);
+             ++m)
+            occluders[occluder_count++] = _scale_rect(menu_rects[m], scale);
         if (window->menu_open && occluder_count < sizeof(occluders) / sizeof(occluders[0]))
             occluders[occluder_count++] = _scale_rect(_window_menu_rect(window), scale);
         for (int j = i + 1; j < desktop->window_count; ++j) {

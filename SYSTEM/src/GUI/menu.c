@@ -100,6 +100,21 @@ static gfx_rect_t _menubar_popup_rect(const _desktop_t *desktop, int menu)
     return rect;
 }
 
+size_t gui_menu_popup_rects(const _desktop_t *desktop, gfx_rect_t out[2])
+{
+    size_t count = 0;
+    if (desktop->open_menu == MENUBAR_MENU_NONE)
+        return 0;
+    gfx_rect_t rect = _menubar_popup_rect(desktop, desktop->open_menu);
+    if (rect.height == 0 && desktop->open_menu == MENUBAR_MENU_WINDOWS)
+        rect.height = MENUBAR_ITEM_HEIGHT;
+    if (rect.width > 0 && rect.height > 0)
+        out[count++] = rect;
+    if (desktop->open_menu == MENUBAR_MENU_VIEW && desktop->hovered_menu_item == 0)
+        out[count++] = _scaling_rect(desktop);
+    return count;
+}
+
 static void _damage_menu_state(_desktop_t *desktop, int open_menu, int hovered_item)
 {
     gfx_rect_t rect = _menubar_popup_rect(desktop, open_menu);
