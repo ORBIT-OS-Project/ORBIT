@@ -1185,6 +1185,8 @@ static gfx_rect_t _scale_rect(gfx_rect_t rect, uint32_t scale)
 
 void gui_window_present(_desktop_t *desktop)
 {
+    int drawn_count = desktop->fusion_target >= 0 ? desktop->window_count - 1
+                                                  : desktop->window_count;
     int focused = desktop->open_menu == MENUBAR_MENU_NONE ? gui_window_focused(desktop) : -1;
     uint32_t scale = desktop->screen.display.scale;
     int top_bar = _window_desktop_top(&desktop->screen);
@@ -1204,7 +1206,7 @@ void gui_window_present(_desktop_t *desktop)
             occluders[occluder_count++] = _scale_rect(menu_rects[m], scale);
         if (window->menu_open && occluder_count < sizeof(occluders) / sizeof(occluders[0]))
             occluders[occluder_count++] = _scale_rect(_window_menu_rect(window), scale);
-        for (int j = i + 1; j < desktop->window_count; ++j) {
+        for (int j = i + 1; j < drawn_count; ++j) {
             const _gui_window_t *above = desktop->windows + j;
             if (!above->minimized && occluder_count < sizeof(occluders) / sizeof(occluders[0]))
                 occluders[occluder_count++] = _scale_rect(
@@ -1212,8 +1214,8 @@ void gui_window_present(_desktop_t *desktop)
         }
         for (int tab = 0; tab < window->tab_count; ++tab) {
             uint32_t flags = 0;
-            bool visible = !window->minimized && tab == window->active_tab && viewport.width > 0
-                           && viewport.height > 0;
+            bool visible = i < drawn_count && !window->minimized && tab == window->active_tab
+                           && viewport.width > 0 && viewport.height > 0;
             if (visible) {
                 flags = GUI_SURFACE_VISIBLE;
                 if (i == focused && !window->menu_open)
