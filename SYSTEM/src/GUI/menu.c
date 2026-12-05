@@ -100,32 +100,35 @@ static gfx_rect_t _menubar_popup_rect(const _desktop_t *desktop, int menu)
     return rect;
 }
 
-size_t gui_menu_popup_rects(const _desktop_t *desktop, gfx_rect_t out[2])
+static size_t _menu_rects(
+    const _desktop_t *desktop, int open_menu, int hovered_item, gfx_rect_t *out, size_t capacity)
 {
     size_t count = 0;
-    if (desktop->open_menu == MENUBAR_MENU_NONE)
-        return 0;
-    gfx_rect_t rect = _menubar_popup_rect(desktop, desktop->open_menu);
-    if (rect.height == 0 && desktop->open_menu == MENUBAR_MENU_WINDOWS)
+    if (count < capacity)
+        out[count++] = (gfx_rect_t){0, 0, desktop->screen.ui_width, MENUBAR_HEIGHT};
+    if (open_menu == MENUBAR_MENU_NONE)
+        return count;
+    gfx_rect_t rect = _menubar_popup_rect(desktop, open_menu);
+    if (rect.height == 0 && open_menu == MENUBAR_MENU_WINDOWS)
         rect.height = MENUBAR_ITEM_HEIGHT;
-    if (rect.width > 0 && rect.height > 0)
+    if (rect.width > 0 && rect.height > 0 && count < capacity)
         out[count++] = rect;
-    if (desktop->open_menu == MENUBAR_MENU_VIEW && desktop->hovered_menu_item == 0)
+    if (open_menu == MENUBAR_MENU_VIEW && hovered_item == 0 && count < capacity)
         out[count++] = _scaling_rect(desktop);
     return count;
 }
 
+size_t gui_menu_rects(const _desktop_t *desktop, gfx_rect_t *out, size_t capacity)
+{
+    return _menu_rects(desktop, desktop->open_menu, desktop->hovered_menu_item, out, capacity);
+}
+
 static void _damage_menu_state(_desktop_t *desktop, int open_menu, int hovered_item)
 {
-    gfx_rect_t rect = _menubar_popup_rect(desktop, open_menu);
-    gui_render_damage_ui(desktop, 0, 0, desktop->screen.ui_width, MENUBAR_HEIGHT);
-    if (rect.height == 0 && open_menu == MENUBAR_MENU_WINDOWS)
-        rect.height = MENUBAR_ITEM_HEIGHT;
-    gui_render_damage_ui(desktop, rect.x, rect.y, rect.width, rect.height);
-    if (open_menu == MENUBAR_MENU_VIEW && hovered_item == 0) {
-        rect = _scaling_rect(desktop);
-        gui_render_damage_ui(desktop, rect.x, rect.y, rect.width, rect.height);
-    }
+    gfx_rect_t rects[3];
+    size_t count = _menu_rects(desktop, open_menu, hovered_item, rects, 3);
+    for (size_t i = 0; i < count; ++i)
+        gui_render_damage_ui(desktop, rects[i].x, rects[i].y, rects[i].width, rects[i].height);
 }
 
 static void _draw_window_menu_icon(gfx_framebuffer_t *fb, int selected)

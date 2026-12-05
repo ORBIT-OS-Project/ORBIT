@@ -1042,12 +1042,15 @@ static void _window_update_hover(_desktop_t *desktop)
     }
 }
 
+static int _drawn_window_count(const _desktop_t *desktop)
+{
+    return desktop->fusion_target >= 0 ? desktop->window_count - 1 : desktop->window_count;
+}
+
 bool gui_window_draw(_desktop_t *desktop)
 {
-    int count = desktop->window_count;
-    const _gui_window_t *source = NULL;
-    if (desktop->fusion_target >= 0)
-        source = desktop->windows + --count;
+    int count = _drawn_window_count(desktop);
+    const _gui_window_t *source = count < desktop->window_count ? desktop->windows + count : NULL;
     for (int i = 0; i < count; ++i)
         if (!_draw_window(desktop, desktop->windows + i, i == desktop->fusion_target ? source : NULL))
             return false;
@@ -1183,35 +1186,35 @@ static gfx_rect_t _scale_rect(gfx_rect_t rect, uint32_t scale)
         rect.height * (int) scale};
 }
 
+static size_t _window_occluders(
+    const _desktop_t *desktop, int index, int drawn_count, gfx_rect_t *out, size_t capacity)
+{
+    size_t count = gui_menu_rects(desktop, out, capacity);
+    for (int j = index; j < drawn_count && count < capacity; ++j) {
+        const _gui_window_t *above = desktop->windows + j;
+        if (above->minimized)
+            continue;
+        if (j > index)
+            out[count++] = (gfx_rect_t){above->x, above->y, above->width, above->height};
+        if (above->menu_open && count < capacity)
+            out[count++] = _window_menu_rect(above);
+    }
+    uint32_t scale = desktop->screen.display.scale;
+    for (size_t i = 0; i < count; ++i)
+        out[i] = _scale_rect(out[i], scale);
+    return count;
+}
+
 void gui_window_present(_desktop_t *desktop)
 {
-    int drawn_count = desktop->fusion_target >= 0 ? desktop->window_count - 1
-                                                  : desktop->window_count;
+    int drawn_count = _drawn_window_count(desktop);
     int focused = desktop->open_menu == MENUBAR_MENU_NONE ? gui_window_focused(desktop) : -1;
-    uint32_t scale = desktop->screen.display.scale;
-    int top_bar = _window_desktop_top(&desktop->screen);
     for (int i = 0; i < desktop->window_count; ++i) {
         const _gui_window_t *window = desktop->windows + i;
         gfx_rect_t viewport = _window_layout(window).viewport;
         gfx_rect_t occluders[64];
-        size_t occluder_count = 0;
-        if (top_bar > 0 && occluder_count < sizeof(occluders) / sizeof(occluders[0]))
-            occluders[occluder_count++]
-                = _scale_rect((gfx_rect_t){0, 0, desktop->screen.ui_width, top_bar}, scale);
-        gfx_rect_t menu_rects[2];
-        size_t menu_count = gui_menu_popup_rects(desktop, menu_rects);
-        for (size_t m = 0;
-             m < menu_count && occluder_count < sizeof(occluders) / sizeof(occluders[0]);
-             ++m)
-            occluders[occluder_count++] = _scale_rect(menu_rects[m], scale);
-        if (window->menu_open && occluder_count < sizeof(occluders) / sizeof(occluders[0]))
-            occluders[occluder_count++] = _scale_rect(_window_menu_rect(window), scale);
-        for (int j = i + 1; j < drawn_count; ++j) {
-            const _gui_window_t *above = desktop->windows + j;
-            if (!above->minimized && occluder_count < sizeof(occluders) / sizeof(occluders[0]))
-                occluders[occluder_count++] = _scale_rect(
-                    (gfx_rect_t){above->x, above->y, above->width, above->height}, scale);
-        }
+        size_t occluder_count = _window_occluders(
+            desktop, i, drawn_count, occluders, sizeof(occluders) / sizeof(occluders[0]));
         for (int tab = 0; tab < window->tab_count; ++tab) {
             uint32_t flags = 0;
             bool visible = i < drawn_count && !window->minimized && tab == window->active_tab
