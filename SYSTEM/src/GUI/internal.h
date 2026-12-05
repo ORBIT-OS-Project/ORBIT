@@ -24,6 +24,9 @@
 #define OGD_MAX_NODES 1024u
 #define OGD_MAX_STRING_BYTES 4096u
 #define OGD_EVENT_CAPACITY 32u
+#define GUI_VIEWPORT_MAX_CLIPS 32u
+#define GUI_MAX_IMAGES 128u
+#define GUI_MAX_IMAGE_BYTES (4u * 1024u * 1024u)
 
 typedef struct _ogd_document ogd_document_t;
 
@@ -39,6 +42,11 @@ typedef struct _ogd_node
     uint32_t data_size;
     uint8_t *payload;
     int scroll[2];
+    gfx_rect_t viewport_rect;
+    gfx_rect_t visible_rects[GUI_VIEWPORT_MAX_CLIPS];
+    uint32_t visible_count;
+    bool viewport_valid;
+    bool viewport_clean;
     struct _ogd_node *parent, *first_child, *next_sibling;
 } _ogd_node_t;
 
@@ -154,6 +162,10 @@ typedef struct
     uint32_t scroll_surface;
     _ogd_axis_t scroll_axis;
     int scroll_grab;
+    uint8_t *cursor_under;
+    size_t cursor_under_size;
+    gfx_rect_t cursor_saved_rect;
+    bool cursor_drawn;
 } _desktop_t;
 
 static inline uint32_t ogd_word(const uint8_t *bytes)
@@ -178,6 +190,85 @@ static inline uint32_t ogd_padded_size(uint32_t size)
     return (size + 3u) & ~3u;
 }
 
+static inline bool gui_rect_intersects(const gfx_rect_t *a, const gfx_rect_t *b)
+{
+    return a->x < b->x + b->width && b->x < a->x + a->width && a->y < b->y + b->height
+           && b->y < a->y + a->height;
+}
+
+static inline void gui_rect_union(gfx_rect_t *rect, const gfx_rect_t *other)
+{
+    int right = rect->x + rect->width > other->x + other->width ? rect->x + rect->width
+                                                                : other->x + other->width;
+    int bottom = rect->y + rect->height > other->y + other->height ? rect->y + rect->height
+                                                                   : other->y + other->height;
+    if (other->x < rect->x)
+        rect->x = other->x;
+    if (other->y < rect->y)
+        rect->y = other->y;
+    rect->width = right - rect->x;
+    rect->height = bottom - rect->y;
+}
+
+static inline gfx_rect_t gui_rect_intersect(gfx_rect_t a, gfx_rect_t b)
+{
+    int x = a.x > b.x ? a.x : b.x;
+    int y = a.y > b.y ? a.y : b.y;
+    int64_t ar = (int64_t) a.x + a.width, br = (int64_t) b.x + b.width;
+    int64_t ab = (int64_t) a.y + a.height, bb = (int64_t) b.y + b.height;
+    int64_t w = (ar < br ? ar : br) - x, h = (ab < bb ? ab : bb) - y;
+    return (gfx_rect_t) {x, y, w > 0 ? (int) w : 0, h > 0 ? (int) h : 0};
+}
+
+static inline uint32_t gui_rect_subtract(
+    gfx_rect_t rect, gfx_rect_t cut, gfx_rect_t *out, uint32_t capacity)
+{
+    gfx_rect_t hit = gui_rect_intersect(rect, cut);
+    if (hit.width <= 0 || hit.height <= 0) {
+        if (capacity > 0)
+            out[0] = rect;
+        return capacity > 0 ? 1u : 0u;
+    }
+    uint32_t count = 0;
+    if (hit.y > rect.y && count < capacity)
+        out[count++] = (gfx_rect_t) {rect.x, rect.y, rect.width, hit.y - rect.y};
+    if (hit.y + hit.height < rect.y + rect.height && count < capacity)
+        out[count++] = (gfx_rect_t) {
+            rect.x, hit.y + hit.height, rect.width, rect.y + rect.height - hit.y - hit.height};
+    if (hit.x > rect.x && count < capacity)
+        out[count++] = (gfx_rect_t) {rect.x, hit.y, hit.x - rect.x, hit.height};
+    if (hit.x + hit.width < rect.x + rect.width && count < capacity)
+        out[count++] = (gfx_rect_t) {
+            hit.x + hit.width, hit.y, rect.x + rect.width - hit.x - hit.width, hit.height};
+    return count;
+}
+
+static inline void gui_damage_add(
+    _gui_damage_t *damage, gfx_rect_t rect, uint32_t width, uint32_t height)
+{
+    if (damage->full || rect.width <= 0 || rect.height <= 0)
+        return;
+    rect = gui_rect_intersect(rect, (gfx_rect_t) {0, 0, (int) width, (int) height});
+    if (rect.width <= 0 || rect.height <= 0)
+        return;
+    for (uint32_t i = 0; i < damage->count;) {
+        if (gui_rect_intersects(&rect, damage->rects + i)) {
+            gui_rect_union(&rect, damage->rects + i);
+            damage->rects[i] = damage->rects[--damage->count];
+            i = 0;
+            continue;
+        }
+        ++i;
+    }
+    if (damage->count >= sizeof(damage->rects) / sizeof(damage->rects[0])) {
+        damage->full = true;
+        return;
+    }
+    damage->rects[damage->count++] = rect;
+}
+
+bool ogd_valid_utf8(const uint8_t *bytes, uint32_t size);
+
 core_status_t ogd_document_control(
     mem_freelist_t *heap,
     mem_pool_t *nodes,
@@ -190,6 +281,7 @@ core_status_t ogd_document_control(
     uint32_t max_bytes,
     void **out_bytes,
     uint32_t *out_size);
+_ogd_node_t *ogd_find_node(_ogd_node_t *root, uint32_t id);
 bool ogd_focusable(const _ogd_node_t *node);
 bool ogd_set_focus(ogd_document_t *doc, _ogd_node_t *node);
 void ogd_reset_pointer(ogd_document_t *doc);
@@ -224,6 +316,20 @@ void ogd_document_title(const ogd_document_t *document, char *title, size_t size
 
 core_status_t gui_surface_mount(vm_task_t *compositor, uint32_t width, uint32_t height);
 void gui_surface_unmount(core_t *core);
+void gui_surface_set_screen(core_t *core, gfx_framebuffer_t *screen);
+void gui_surface_lock_screen(void);
+void gui_surface_unlock_screen(void);
+void gui_surface_display_changed(core_t *core, const display_settings_t *settings);
+void gui_surface_sync_viewports(
+    core_t *core,
+    uint32_t number,
+    gfx_rect_t viewport,
+    const gfx_rect_t *occluders,
+    size_t occluder_count,
+    bool visible);
+void gui_surface_expose_damage(core_t *core, uint32_t number, gfx_rect_t screen_damage);
+size_t gui_surface_clean_viewports(core_t *core, gfx_rect_t *out_rects, size_t capacity);
+bool gui_surface_take_flush(core_t *core, _gui_damage_t *out_flush);
 bool gui_surface_spawn(vm_task_t *creator, core_rsrc_handle_t package, uint32_t *number);
 bool gui_surface_create_native(
     vm_task_t *creator, const char *title, const char *text, uint32_t *number);

@@ -39,6 +39,24 @@ static const _ogd_box_t *_hit(const _ogd_box_t *boxes, int x, int y)
     return hit;
 }
 
+static ogd_event_t _change_event(const _ogd_node_t *node)
+{
+    ogd_event_t event;
+    memset(&event, 0, sizeof(event));
+    event.type = OGD_EVENT_CHANGE;
+    event.id = node->header.id;
+    if (node->header.type == OGD_NODE_CHECKBOX)
+        event.data.checkbox.checked = ogd_word(node->payload);
+    else if (node->header.type == OGD_NODE_SLIDER) {
+        event.data.range.minimum = (int32_t) ogd_signed_word(node->payload);
+        event.data.range.maximum = (int32_t) ogd_signed_word(node->payload + 4u);
+        event.data.range.current = (int32_t) ogd_signed_word(node->payload + 8u);
+        event.data.range.step = (int32_t) ogd_signed_word(node->payload + 12u);
+    } else if (node->header.type == OGD_NODE_TEXT_INPUT)
+        event.data.text_input.text_size = ogd_word(node->payload);
+    return event;
+}
+
 static bool _shows_hover(const _ogd_node_t *target)
 {
     if (target == NULL)
@@ -46,7 +64,7 @@ static bool _shows_hover(const _ogd_node_t *target)
     const ogd_node_t *node = &target->header;
     return (node->flags & OGD_NODE_FLAG_DISABLED) == 0
            && (node->type == OGD_NODE_BUTTON || node->type == OGD_NODE_CHECKBOX
-               || node->type == OGD_NODE_SLIDER);
+               || (node->type == OGD_NODE_SLIDER && (node->flags & OGD_NODE_FLAG_READ_ONLY) == 0));
 }
 
 static bool _commit_slider(_ogd_node_t *node, int64_t value)
@@ -150,9 +168,9 @@ bool ogd_document_pointer(
     if (box != NULL) {
         _ogd_node_t *node = box->node;
         uint32_t type = node->header.type;
-        if (type == OGD_NODE_SLIDER) {
+        if (type == OGD_NODE_SLIDER && (node->header.flags & OGD_NODE_FLAG_READ_ONLY) == 0) {
             if (_point_slider(node, box->inner, x, y)) {
-                *event = (ogd_event_t){OGD_EVENT_CHANGE, node->header.id};
+                *event = _change_event(node);
                 changed = true;
             }
         } else if (
@@ -167,9 +185,9 @@ bool ogd_document_pointer(
             if (hit == node) {
                 if (type == OGD_NODE_CHECKBOX) {
                     _toggle(node);
-                    *event = (ogd_event_t){OGD_EVENT_CHANGE, node->header.id};
+                    *event = _change_event(node);
                 } else if (type == OGD_NODE_BUTTON)
-                    *event = (ogd_event_t){OGD_EVENT_ACTIVATE, node->header.id};
+                    *event = (ogd_event_t){.type = OGD_EVENT_ACTIVATE, .id = node->header.id};
             }
             doc->pressed = NULL;
             changed = true;
@@ -315,7 +333,7 @@ static bool _text_key(
     }
     if (!_edit(heap, doc, node, first, end, bytes, count))
         return false;
-    *output = (ogd_event_t){OGD_EVENT_CHANGE, node->header.id};
+    *output = _change_event(node);
     return true;
 }
 
@@ -368,9 +386,9 @@ bool ogd_document_key(
         doc->key_pressed = NULL;
         if (node->header.type == OGD_NODE_CHECKBOX) {
             _toggle(node);
-            *output = (ogd_event_t){OGD_EVENT_CHANGE, node->header.id};
+            *output = _change_event(node);
         } else
-            *output = (ogd_event_t){OGD_EVENT_ACTIVATE, node->header.id};
+            *output = (ogd_event_t){.type = OGD_EVENT_ACTIVATE, .id = node->header.id};
         return true;
     }
     if ((modifiers & OGD_MOD_ALT) != 0)
@@ -409,7 +427,7 @@ bool ogd_document_key(
         if ((key == INPUT_KEY_ENTER || key == INPUT_KEY_PAD_ENTER)
             && (node->header.flags & OGD_NODE_FLAG_MULTILINE) == 0
             && (modifiers & OGD_MOD_CTRL) == 0) {
-            *output = (ogd_event_t){OGD_EVENT_ACTIVATE, node->header.id};
+            *output = (ogd_event_t){.type = OGD_EVENT_ACTIVATE, .id = node->header.id};
             return false;
         }
         return _text_key(heap, doc, node, inner, key, modifiers, output);
@@ -420,7 +438,7 @@ bool ogd_document_key(
         doc->activation_key = key;
         return true;
     }
-    if (node->header.type != OGD_NODE_SLIDER)
+    if (node->header.type != OGD_NODE_SLIDER || (node->header.flags & OGD_NODE_FLAG_READ_ONLY) != 0)
         return false;
     int64_t min = ogd_signed_word(node->payload), max = ogd_signed_word(node->payload + 4u);
     int64_t current = ogd_signed_word(node->payload + 8u);
@@ -446,6 +464,6 @@ bool ogd_document_key(
     }
     if (!_commit_slider(node, value))
         return false;
-    *output = (ogd_event_t){OGD_EVENT_CHANGE, node->header.id};
+    *output = _change_event(node);
     return true;
 }

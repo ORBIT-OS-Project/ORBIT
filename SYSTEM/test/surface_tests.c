@@ -282,7 +282,10 @@ TEST("A waiting surface read wakes for close state or destruction")
         if (_force_close)
             assert(status == CORE_ERROR_BAD_HANDLE);
         else {
-            const ogd_event_t event = {OGD_EVENT_STATE, 0};
+            ogd_event_t event;
+            memset(&event, 0, sizeof(event));
+            event.type = OGD_EVENT_STATE;
+            event.data.state = (ogd_state_event_t){100, 60, GUI_SURFACE_CLOSE_REQUESTED};
             assert(
                 status == CORE_OK && size == sizeof(event)
                 && memcmp(output, &event, sizeof(event)) == 0);
@@ -332,7 +335,10 @@ TEST("A submitted surface read parks its worker until an event or task exit")
     vm_task_t task;
     core_rsrc_handle_t root, events;
     core_rsrc_result_t result;
-    const ogd_event_t state = {OGD_EVENT_STATE, 0};
+    ogd_event_t state;
+    memset(&state, 0, sizeof(state));
+    state.type = OGD_EVENT_STATE;
+    state.data.state = (ogd_state_event_t){100, 60, GUI_SURFACE_VISIBLE};
     _open_surface(&task, &root, &events);
     _defer_workers = true;
 

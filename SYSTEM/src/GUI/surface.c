@@ -4,6 +4,7 @@
  */
 
 #include <CORE/tasks.h>
+#include <limits.h>
 #include <string.h>
 
 #include "internal.h"
@@ -20,6 +21,17 @@ typedef struct _surface_holder
     struct _surface_holder *next;
 } _surface_holder_t;
 
+typedef struct _gui_image
+{
+    uint32_t id;
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t byte_size;
+    uint8_t *data;
+    struct _gui_image *next;
+} _gui_image_t;
+
 typedef struct _surface
 {
     uint32_t references, number;
@@ -32,6 +44,9 @@ typedef struct _surface
     mem_pool_t nodes;
     ogd_document_t *document;
     _ogd_events_t events;
+    _gui_image_t *images;
+    uint32_t image_count, next_image_id;
+    size_t image_bytes;
     vm_task_t *creator;
     _surface_holder_t *holders;
     struct _surface *next;
@@ -44,11 +59,24 @@ struct _surface_store
     mem_arena_t scratch;
     _surface_t *surfaces;
     vm_task_t *compositor;
+    gfx_framebuffer_t *screen;
+    _gui_damage_t flush;
     uint64_t next_number, revision;
     uint32_t max_width, max_height;
 };
 
 static hal_lock_t _surface_lock;
+static hal_lock_t _screen_lock;
+
+void gui_surface_lock_screen(void)
+{
+    hal_lock_acquire(&_screen_lock);
+}
+
+void gui_surface_unlock_screen(void)
+{
+    hal_lock_release(&_screen_lock);
+}
 
 static _surface_t **_find_surface(_surface_store_t *store, uint32_t number)
 {
@@ -66,10 +94,35 @@ static _surface_holder_t **_find_holder(_surface_t *surface, vm_task_t *task)
     return link;
 }
 
+static _gui_image_t **_find_image(_surface_t *surface, uint32_t id)
+{
+    _gui_image_t **link = &surface->images;
+    while (*link != NULL && (*link)->id != id)
+        link = &(*link)->next;
+    return link;
+}
+
 static uint64_t _touch(_surface_store_t *store)
 {
     core_rsrc_task_notify(store->compositor);
     return ++store->revision;
+}
+
+static void _free_images(_surface_t *surface, bool native_only)
+{
+    _gui_image_t **link = &surface->images;
+    while (*link != NULL) {
+        _gui_image_t *image = *link;
+        if (native_only && image->format != GUI_IMAGE_FORMAT_NATIVE) {
+            link = &image->next;
+            continue;
+        }
+        *link = image->next;
+        surface->image_count--;
+        surface->image_bytes -= image->byte_size;
+        mem_freelist_free(&surface->heap, image->data);
+        mem_freelist_free(&surface->heap, image);
+    }
 }
 
 static void _destroy_surface(_surface_store_t *store, _surface_t **link)
@@ -81,6 +134,7 @@ static void _destroy_surface(_surface_store_t *store, _surface_t **link)
     _touch(store);
     if (surface->reader != NULL)
         core_rsrc_job_wake(surface->reader);
+    _free_images(surface, false);
     mem_pool_deinit(&surface->nodes);
     mem_freelist_deinit(&surface->heap);
     surface->document = NULL;
@@ -219,6 +273,7 @@ static core_status_t _create(
         .revision = _touch(store),
         .info = info,
         .store = store,
+        .next_image_id = 1u,
         .creator = creator,
         .next = store->surfaces,
     };
@@ -258,6 +313,31 @@ static core_status_t _create_resource(
     return status;
 }
 
+static void _merge_expose(ogd_expose_event_t *dst, const ogd_expose_event_t *src)
+{
+    uint32_t ax0 = dst->expose_x, ay0 = dst->expose_y;
+    uint32_t ax1 = ax0 + dst->expose_width, ay1 = ay0 + dst->expose_height;
+    uint32_t bx0 = src->expose_x, by0 = src->expose_y;
+    uint32_t bx1 = bx0 + src->expose_width, by1 = by0 + src->expose_height;
+    uint32_t x0 = ax0 < bx0 ? ax0 : bx0;
+    uint32_t y0 = ay0 < by0 ? ay0 : by0;
+    uint32_t x1 = ax1 > bx1 ? ax1 : bx1;
+    uint32_t y1 = ay1 > by1 ? ay1 : by1;
+    *dst = *src;
+    if (x0 > dst->width)
+        x0 = dst->width;
+    if (y0 > dst->height)
+        y0 = dst->height;
+    if (x1 > dst->width)
+        x1 = dst->width;
+    if (y1 > dst->height)
+        y1 = dst->height;
+    dst->expose_x = x0;
+    dst->expose_y = y0;
+    dst->expose_width = x1 > x0 ? x1 - x0 : 0;
+    dst->expose_height = y1 > y0 ? y1 - y0 : 0;
+}
+
 static void _queue_event(_surface_t *surface, ogd_event_t event)
 {
     if (event.type == 0 || (event.id == OGD_ANONYMOUS && event.type != OGD_EVENT_STATE))
@@ -266,16 +346,25 @@ static void _queue_event(_surface_t *surface, ogd_event_t event)
     bool overflow = false;
     for (uint32_t i = 0; i < queue->count; ++i) {
         ogd_event_t *record = queue->records + i;
-        if ((event.type == OGD_EVENT_CHANGE || event.type == OGD_EVENT_STATE)
-            && record->type == event.type && record->id == event.id)
-            return;
+        if (record->type == event.type && record->id == event.id) {
+            if (event.type == OGD_EVENT_CHANGE || event.type == OGD_EVENT_STATE) {
+                record->data = event.data;
+                return;
+            }
+            if (event.type == OGD_EVENT_EXPOSE) {
+                _merge_expose(&record->data.expose, &event.data.expose);
+                return;
+            }
+        }
         overflow |= record->type == OGD_EVENT_OVERFLOW;
     }
     if (queue->count < OGD_EVENT_CAPACITY + overflow)
         queue->records[queue->count++] = event;
-    else if (!overflow)
-        queue->records[queue->count++] = (ogd_event_t){OGD_EVENT_OVERFLOW, 0};
-    else
+    else if (!overflow) {
+        ogd_event_t over = {0};
+        over.type = OGD_EVENT_OVERFLOW;
+        queue->records[queue->count++] = over;
+    } else
         return;
     if (surface->reader != NULL)
         core_rsrc_job_wake(surface->reader);
@@ -291,8 +380,13 @@ static void _commit(
 {
     uint32_t current = _focus_id(surface->document);
     if (current != focus) {
-        _queue_event(surface, (ogd_event_t){OGD_EVENT_FOCUS_OUT, focus});
-        _queue_event(surface, (ogd_event_t){OGD_EVENT_FOCUS_IN, current});
+        ogd_event_t out = {0}, in = {0};
+        out.type = OGD_EVENT_FOCUS_OUT;
+        out.id = focus;
+        in.type = OGD_EVENT_FOCUS_IN;
+        in.id = current;
+        _queue_event(surface, out);
+        _queue_event(surface, in);
     }
     _queue_event(surface, event);
     if (changed)
@@ -301,7 +395,366 @@ static void _commit(
 
 static void _commit_state(_surface_store_t *store, _surface_t *surface)
 {
-    _commit(store, surface, _focus_id(surface->document), true, (ogd_event_t){OGD_EVENT_STATE, 0});
+    ogd_event_t event;
+    memset(&event, 0, sizeof(event));
+    event.type = OGD_EVENT_STATE;
+    event.data.state
+        = (ogd_state_event_t){surface->info.width, surface->info.height, surface->info.flags};
+    _commit(store, surface, _focus_id(surface->document), true, event);
+}
+
+static bool _image_byte_size(
+    const display_settings_t *display,
+    uint32_t format,
+    uint32_t width,
+    uint32_t height,
+    uint32_t *out_bytes)
+{
+    uint64_t row_bytes;
+    if (format == GUI_IMAGE_FORMAT_MASK)
+        row_bytes = ((uint64_t) width + 7u) / 8u;
+    else if (display == NULL)
+        return width == 0 || height == 0 ? (*out_bytes = 0, true) : false;
+    else if (display->mode == DISPLAY_MODE_TRUECOLOR)
+        row_bytes = (uint64_t) width * (((uint64_t) display->bpp + 7u) / 8u);
+    else if (display->mode == DISPLAY_MODE_INDEXED || display->mode == DISPLAY_MODE_MONOCHROME) {
+        if (display->bpp == 0 || display->bpp > 8u || (8u % display->bpp) != 0)
+            return false;
+        row_bytes = ((uint64_t) width * display->bpp + 7u) / 8u;
+    } else
+        return false;
+    if (height != 0 && row_bytes > UINT32_MAX / height)
+        return false;
+    *out_bytes = (uint32_t) (row_bytes * height);
+    return true;
+}
+
+static core_status_t _create_image(
+    core_rsrc_job_t *job,
+    _surface_store_t *store,
+    _surface_t *surface,
+    const uint8_t *input,
+    uint32_t input_size,
+    uint32_t max_bytes,
+    void **out_bytes,
+    uint32_t *out_size)
+{
+    if (input_size < 12u)
+        return CORE_ERROR_INVALID_ARGUMENT;
+    uint32_t format = ogd_word(input);
+    uint32_t width = ogd_word(input + 4u);
+    uint32_t height = ogd_word(input + 8u);
+    uint32_t expected = 0;
+    const display_settings_t *display = store->screen != NULL ? &store->screen->display : NULL;
+    if (width == 0 || height == 0 || format > GUI_IMAGE_FORMAT_MASK
+        || !_image_byte_size(display, format, width, height, &expected)
+        || input_size - 12u != expected)
+        return CORE_ERROR_INVALID_ARGUMENT;
+    if (max_bytes < sizeof(uint32_t) || surface->image_count >= GUI_MAX_IMAGES
+        || expected > GUI_MAX_IMAGE_BYTES - surface->image_bytes || surface->next_image_id == 0)
+        return CORE_ERROR_OUT_OF_RANGE;
+
+    _gui_image_t *image = mem_freelist_alloc(&surface->heap, sizeof(*image));
+    if (image == NULL)
+        return CORE_ERROR_NO_MEMORY;
+    uint8_t *data = mem_freelist_alloc(&surface->heap, expected);
+    if (data == NULL) {
+        mem_freelist_free(&surface->heap, image);
+        return CORE_ERROR_NO_MEMORY;
+    }
+    memcpy(data, input + 12u, expected);
+    uint32_t id = surface->next_image_id++;
+    *image = (_gui_image_t){
+        .id = id,
+        .format = format,
+        .width = width,
+        .height = height,
+        .byte_size = expected,
+        .data = data,
+        .next = surface->images,
+    };
+    uint8_t id_bytes[4];
+    ogd_write_word(id_bytes, id);
+    core_status_t status = core_rsrc_copy_out(job, id_bytes, sizeof(id_bytes), out_bytes, out_size);
+    if (status != CORE_OK) {
+        mem_freelist_free(&surface->heap, data);
+        mem_freelist_free(&surface->heap, image);
+        return status;
+    }
+    surface->images = image;
+    surface->image_count++;
+    surface->image_bytes += expected;
+    return CORE_OK;
+}
+
+static core_status_t _destroy_image(_surface_t *surface, const uint8_t *input, uint32_t input_size)
+{
+    if (input_size != 4u)
+        return CORE_ERROR_INVALID_ARGUMENT;
+    uint32_t id = ogd_word(input);
+    _gui_image_t **link = _find_image(surface, id);
+    if (*link == NULL)
+        return CORE_ERROR_NOT_FOUND;
+    _gui_image_t *image = *link;
+    *link = image->next;
+    surface->image_count--;
+    surface->image_bytes -= image->byte_size;
+    mem_freelist_free(&surface->heap, image->data);
+    mem_freelist_free(&surface->heap, image);
+    return CORE_OK;
+}
+
+static core_status_t _draw_step(
+    const display_settings_t *display,
+    _surface_t *surface,
+    const uint8_t *bytes,
+    uint32_t size,
+    uint32_t *offset,
+    uint32_t *out_cmd,
+    const uint8_t **out_args,
+    bool validate)
+{
+    if (size - *offset < 4u)
+        return CORE_ERROR_INVALID_ARGUMENT;
+    uint32_t cmd = ogd_word(bytes + *offset);
+    uint32_t pos = *offset + 4u;
+    uint32_t advance = 0;
+    switch (cmd) {
+    case GUI_DRAW_CMD_FILL:
+    case GUI_DRAW_CMD_LINE:
+        advance = 20u;
+        break;
+    case GUI_DRAW_CMD_RECT:
+        advance = 24u;
+        break;
+    case GUI_DRAW_CMD_CLIP:
+        advance = 16u;
+        break;
+    case GUI_DRAW_CMD_CLEAR_CLIP:
+        advance = 0;
+        break;
+    case GUI_DRAW_CMD_TEXT: {
+        if (size - pos < 16u)
+            return CORE_ERROR_INVALID_ARGUMENT;
+        uint32_t text_size = ogd_word(bytes + pos + 12u);
+        if (validate && text_size > OGD_MAX_STRING_BYTES)
+            return CORE_ERROR_OUT_OF_RANGE;
+        uint32_t padded = ogd_padded_size(text_size);
+        if (size - pos - 16u < padded || (validate && !ogd_valid_utf8(bytes + pos + 16u, text_size)))
+            return CORE_ERROR_INVALID_ARGUMENT;
+        advance = 16u + padded;
+        break;
+    }
+    case GUI_DRAW_CMD_PIXELS: {
+        if (size - pos < 16u)
+            return CORE_ERROR_INVALID_ARGUMENT;
+        uint32_t pixel_bytes = 0;
+        if (!_image_byte_size(
+                display,
+                GUI_IMAGE_FORMAT_NATIVE,
+                ogd_word(bytes + pos + 8u),
+                ogd_word(bytes + pos + 12u),
+                &pixel_bytes))
+            return CORE_ERROR_INVALID_ARGUMENT;
+        uint32_t padded = ogd_padded_size(pixel_bytes);
+        if (padded < pixel_bytes || size - pos - 16u < padded)
+            return CORE_ERROR_INVALID_ARGUMENT;
+        advance = 16u + padded;
+        break;
+    }
+    case GUI_DRAW_CMD_IMAGE: {
+        if (size - pos < 32u)
+            return CORE_ERROR_INVALID_ARGUMENT;
+        if (validate) {
+            _gui_image_t *image = *_find_image(surface, ogd_word(bytes + pos));
+            uint32_t sx = ogd_word(bytes + pos + 12u), sy = ogd_word(bytes + pos + 16u);
+            uint32_t w = ogd_word(bytes + pos + 20u), h = ogd_word(bytes + pos + 24u);
+            if (image == NULL)
+                return CORE_ERROR_NOT_FOUND;
+            if (sx > image->width || sy > image->height
+                || ((w != 0 || h != 0) && (w > image->width - sx || h > image->height - sy)))
+                return CORE_ERROR_OUT_OF_RANGE;
+        }
+        advance = 32u;
+        break;
+    }
+    default:
+        return CORE_ERROR_INVALID_ARGUMENT;
+    }
+    if (size - pos < advance)
+        return CORE_ERROR_INVALID_ARGUMENT;
+    *out_cmd = cmd;
+    *out_args = bytes + pos;
+    *offset = pos + advance;
+    return CORE_OK;
+}
+
+static gfx_rect_t _ui_to_screen(gfx_rect_t ui, uint32_t scale)
+{
+    int64_t x = (int64_t) ui.x * scale, y = (int64_t) ui.y * scale;
+    int64_t w = (int64_t) ui.width * scale, h = (int64_t) ui.height * scale;
+    x = x < INT_MIN ? INT_MIN : x > INT_MAX ? INT_MAX : x;
+    y = y < INT_MIN ? INT_MIN : y > INT_MAX ? INT_MAX : y;
+    w = w < 0 ? 0 : w > INT_MAX ? INT_MAX : w;
+    h = h < 0 ? 0 : h > INT_MAX ? INT_MAX : h;
+    return (gfx_rect_t){(int) x, (int) y, (int) w, (int) h};
+}
+
+static core_status_t _draw_viewport(
+    _surface_store_t *store, _surface_t *surface, const uint8_t *input, uint32_t input_size)
+{
+    if (input_size < 4u)
+        return CORE_ERROR_INVALID_ARGUMENT;
+    uint32_t node_id = ogd_word(input);
+    if (node_id == OGD_ANONYMOUS || surface->document == NULL)
+        return CORE_ERROR_NOT_FOUND;
+    _ogd_node_t *node = ogd_find_node(surface->document->root, node_id);
+    if (node == NULL)
+        return CORE_ERROR_NOT_FOUND;
+    if (node->header.type != OGD_NODE_VIEWPORT)
+        return CORE_ERROR_INVALID_ARGUMENT;
+
+    const uint8_t *bytes = input + 4u;
+    uint32_t size = input_size - 4u, offset = 0, cmd = 0;
+    const uint8_t *args = NULL;
+    const display_settings_t *display = store->screen != NULL ? &store->screen->display : NULL;
+    while (offset < size) {
+        core_status_t status = _draw_step(display, surface, bytes, size, &offset, &cmd, &args, true);
+        if (status != CORE_OK)
+            return status;
+    }
+    if (store->screen == NULL || !node->viewport_valid || node->visible_count == 0 || size == 0)
+        return CORE_OK;
+
+    gfx_framebuffer_t *fb = store->screen;
+    gfx_rect_t saved_clip = fb->clip, batch_clip = {0};
+    int ox = node->viewport_rect.x, oy = node->viewport_rect.y;
+    bool has_clip = false, drew = false;
+    offset = 0;
+
+    while (offset < size) {
+        _draw_step(display, surface, bytes, size, &offset, &cmd, &args, false);
+        if (cmd == GUI_DRAW_CMD_CLIP) {
+            uint32_t cw = ogd_word(args + 8u), ch = ogd_word(args + 12u);
+            has_clip = true;
+            batch_clip = (cw == 0 || ch == 0) ? (gfx_rect_t){0, 0, 0, 0}
+                                              : _ui_to_screen(
+                                                    (gfx_rect_t){
+                                                        ox + (int) ogd_signed_word(args),
+                                                        oy + (int) ogd_signed_word(args + 4u),
+                                                        (int) cw,
+                                                        (int) ch},
+                                                    fb->display.scale);
+            continue;
+        }
+        if (cmd == GUI_DRAW_CMD_CLEAR_CLIP) {
+            has_clip = false;
+            continue;
+        }
+        for (uint32_t v = 0; v < node->visible_count; ++v) {
+            gfx_rect_t eff = has_clip ? gui_rect_intersect(node->visible_rects[v], batch_clip)
+                                      : node->visible_rects[v];
+            if (eff.width <= 0 || eff.height <= 0)
+                continue;
+            fb->clip = eff;
+            switch (cmd) {
+            case GUI_DRAW_CMD_FILL:
+                gfx_fill_area_native(
+                    fb,
+                    ox + (int) ogd_signed_word(args),
+                    oy + (int) ogd_signed_word(args + 4u),
+                    (int) ogd_word(args + 8u),
+                    (int) ogd_word(args + 12u),
+                    ogd_word(args + 16u));
+                break;
+            case GUI_DRAW_CMD_RECT:
+                gfx_draw_rect_native(
+                    fb,
+                    ox + (int) ogd_signed_word(args),
+                    oy + (int) ogd_signed_word(args + 4u),
+                    (int) ogd_word(args + 8u),
+                    (int) ogd_word(args + 12u),
+                    ogd_word(args + 16u),
+                    (int) ogd_word(args + 20u));
+                break;
+            case GUI_DRAW_CMD_LINE:
+                gfx_draw_line_native(
+                    fb,
+                    ox + (int) ogd_signed_word(args),
+                    oy + (int) ogd_signed_word(args + 4u),
+                    ox + (int) ogd_signed_word(args + 8u),
+                    oy + (int) ogd_signed_word(args + 12u),
+                    ogd_word(args + 16u));
+                break;
+            case GUI_DRAW_CMD_TEXT:
+                gfx_draw_text_native(
+                    fb,
+                    ox + (int) ogd_signed_word(args),
+                    oy + (int) ogd_signed_word(args + 4u),
+                    args + 16u,
+                    ogd_word(args + 12u),
+                    ogd_word(args + 8u));
+                break;
+            case GUI_DRAW_CMD_PIXELS:
+                gfx_blit_native(
+                    fb,
+                    ox + (int) ogd_signed_word(args),
+                    oy + (int) ogd_signed_word(args + 4u),
+                    0,
+                    0,
+                    (int) ogd_word(args + 8u),
+                    (int) ogd_word(args + 12u),
+                    (int) ogd_word(args + 8u),
+                    args + 16u);
+                break;
+            case GUI_DRAW_CMD_IMAGE: {
+                _gui_image_t *image = *_find_image(surface, ogd_word(args));
+                int dx = ox + (int) ogd_signed_word(args + 4u);
+                int dy = oy + (int) ogd_signed_word(args + 8u);
+                uint32_t sx = ogd_word(args + 12u), sy = ogd_word(args + 16u);
+                uint32_t w = ogd_word(args + 20u), h = ogd_word(args + 24u);
+                if (w == 0 && h == 0) {
+                    w = image->width - sx;
+                    h = image->height - sy;
+                }
+                if (image->format == GUI_IMAGE_FORMAT_NATIVE)
+                    gfx_blit_native(
+                        fb,
+                        dx,
+                        dy,
+                        (int) sx,
+                        (int) sy,
+                        (int) w,
+                        (int) h,
+                        (int) image->width,
+                        image->data);
+                else
+                    gfx_draw_bitmap_native(
+                        fb,
+                        dx,
+                        dy,
+                        (int) sx,
+                        (int) sy,
+                        (int) w,
+                        (int) h,
+                        (int) image->width,
+                        image->data,
+                        ogd_word(args + 28u));
+                break;
+            }
+            }
+            gui_damage_add(&store->flush, eff, fb->display.width, fb->display.height);
+            drew = true;
+        }
+    }
+
+    fb->clip = saved_clip;
+    if (drew) {
+        node->viewport_clean = true;
+        if (store->compositor != NULL)
+            core_rsrc_task_notify(store->compositor);
+    }
+    return CORE_OK;
 }
 
 static core_status_t _read_events(
@@ -358,15 +811,18 @@ static core_status_t _control(
 {
     _surface_store_t *store = context;
     _surface_t *surface = resource;
-    uint32_t right = op == GUI_SURFACE_OP_CREATE      ? GUI_SURFACE_RIGHT_CREATE
-                     : op >= GUI_SURFACE_OP_GET_VALUE ? GUI_SURFACE_RIGHT_EVENTS
-                                                      : GUI_SURFACE_RIGHT_EDIT;
+    uint32_t right = op == GUI_SURFACE_OP_CREATE ? GUI_SURFACE_RIGHT_CREATE
+                     : (op == GUI_SURFACE_OP_GET_VALUE || op == GUI_SURFACE_OP_READ_EVENTS)
+                         ? GUI_SURFACE_RIGHT_EVENTS
+                         : GUI_SURFACE_RIGHT_EDIT;
     core_status_t status;
-    if (op < GUI_SURFACE_OP_ATTACH || op > GUI_SURFACE_OP_CREATE
+    if (op < GUI_SURFACE_OP_ATTACH || op > GUI_SURFACE_OP_DESTROY_IMAGE
         || (surface == NULL) != (op == GUI_SURFACE_OP_CREATE))
         return CORE_ERROR_NOT_SUPPORTED;
     if ((core_rsrc_job_rights(job) & right) == 0)
         return CORE_ERROR_PERMISSION_DENIED;
+    if (op == GUI_SURFACE_OP_DRAW)
+        hal_lock_acquire(&_screen_lock);
     hal_lock_acquire(&_surface_lock);
     if (surface == NULL)
         status
@@ -379,7 +835,14 @@ static core_status_t _control(
         status = input_size == 0 ? CORE_OK : CORE_ERROR_INVALID_ARGUMENT;
         if (status == CORE_OK)
             _destroy_surface(store, _find_surface(store, surface->number));
-    } else {
+    } else if (op == GUI_SURFACE_OP_DRAW)
+        status = _draw_viewport(store, surface, input, input_size);
+    else if (op == GUI_SURFACE_OP_CREATE_IMAGE)
+        status
+            = _create_image(job, store, surface, input, input_size, max_bytes, out_bytes, out_size);
+    else if (op == GUI_SURFACE_OP_DESTROY_IMAGE)
+        status = _destroy_image(surface, input, input_size);
+    else {
         uint32_t focus = _focus_id(surface->document);
         status = ogd_document_control(
             &surface->heap,
@@ -397,6 +860,8 @@ static core_status_t _control(
             _commit(store, surface, focus, true, (ogd_event_t){0});
     }
     hal_lock_release(&_surface_lock);
+    if (op == GUI_SURFACE_OP_DRAW)
+        hal_lock_release(&_screen_lock);
     return status;
 }
 
@@ -514,9 +979,108 @@ void gui_surface_unmount(core_t *core)
     hal_lock_acquire(&_surface_lock);
     _clear(store);
     store->compositor = NULL;
+    store->screen = NULL;
     store->max_width = 0;
     hal_lock_release(&_surface_lock);
     core_rsrc_unmount(core, SURFACE_PATH);
+}
+
+void gui_surface_set_screen(core_t *core, gfx_framebuffer_t *screen)
+{
+    _surface_store_t *store = _store(core);
+    if (store == NULL)
+        return;
+    hal_lock_acquire(&_surface_lock);
+    store->screen = screen;
+    hal_lock_release(&_surface_lock);
+}
+
+static void _emit_expose(
+    _surface_t *surface,
+    const display_settings_t *display,
+    const _ogd_node_t *node,
+    gfx_rect_t local)
+{
+    if (node->header.id == OGD_ANONYMOUS || node->viewport_rect.width <= 0
+        || node->viewport_rect.height <= 0 || local.width <= 0 || local.height <= 0)
+        return;
+    ogd_event_t event = {0};
+    event.type = OGD_EVENT_EXPOSE;
+    event.id = node->header.id;
+    event.data.expose = (ogd_expose_event_t){
+        .width = (uint32_t) node->viewport_rect.width,
+        .height = (uint32_t) node->viewport_rect.height,
+        .expose_x = (uint32_t) local.x,
+        .expose_y = (uint32_t) local.y,
+        .expose_width = (uint32_t) local.width,
+        .expose_height = (uint32_t) local.height,
+        .mode = display->mode,
+        .bpp = display->bpp,
+    };
+    memcpy(event.data.expose.format, &display->format, sizeof(event.data.expose.format));
+    _queue_event(surface, event);
+}
+
+static void _expose_all_viewports(
+    _surface_t *surface, const display_settings_t *display, _ogd_node_t *node)
+{
+    if (node == NULL)
+        return;
+    if (node->header.type == OGD_NODE_VIEWPORT && node->viewport_valid && node->visible_count > 0)
+        _emit_expose(
+            surface,
+            display,
+            node,
+            (gfx_rect_t){0, 0, node->viewport_rect.width, node->viewport_rect.height});
+    for (_ogd_node_t *child = node->first_child; child != NULL; child = child->next_sibling)
+        _expose_all_viewports(surface, display, child);
+}
+
+void gui_surface_display_changed(core_t *core, const display_settings_t *settings)
+{
+    _surface_store_t *store = _store(core);
+    if (store == NULL || settings == NULL)
+        return;
+    hal_lock_acquire(&_surface_lock);
+    for (_surface_t *surface = store->surfaces; surface != NULL; surface = surface->next) {
+        _free_images(surface, true);
+        if (surface->document != NULL)
+            _expose_all_viewports(surface, settings, surface->document->root);
+    }
+    hal_lock_release(&_surface_lock);
+}
+
+static uint32_t _compute_visible_rects(
+    gfx_rect_t base,
+    const gfx_rect_t *occluders,
+    size_t occluder_count,
+    gfx_rect_t *out,
+    uint32_t capacity)
+{
+    gfx_rect_t temp[GUI_VIEWPORT_MAX_CLIPS];
+    uint32_t count = 0;
+    if (base.width <= 0 || base.height <= 0 || capacity == 0)
+        return 0;
+    out[count++] = base;
+    for (size_t i = 0; i < occluder_count && count > 0; ++i) {
+        uint32_t next = 0;
+        for (uint32_t j = 0; j < count && next < capacity; ++j)
+            next += gui_rect_subtract(out[j], occluders[i], temp + next, capacity - next);
+        memcpy(out, temp, next * sizeof(*out));
+        count = next;
+    }
+    return count;
+}
+
+static void _clear_viewports(_ogd_node_t *node)
+{
+    if (node == NULL)
+        return;
+    node->visible_count = 0;
+    node->viewport_valid = false;
+    node->viewport_clean = false;
+    for (_ogd_node_t *child = node->first_child; child != NULL; child = child->next_sibling)
+        _clear_viewports(child);
 }
 
 static _surface_t *_acquire(core_t *core, uint32_t number, _surface_store_t **out_store)
@@ -531,6 +1095,215 @@ static _surface_t *_acquire(core_t *core, uint32_t number, _surface_store_t **ou
         hal_lock_release(&_surface_lock);
     *out_store = store;
     return surface;
+}
+
+static gfx_rect_t _layout_viewport(const _surface_t *surface, gfx_rect_t viewport)
+{
+    if (surface->presented && (surface->info.flags & GUI_SURFACE_RESIZABLE) == 0) {
+        viewport.width = (int) surface->info.width;
+        viewport.height = (int) surface->info.height;
+    }
+    return viewport;
+}
+
+void gui_surface_sync_viewports(
+    core_t *core,
+    uint32_t number,
+    gfx_rect_t viewport,
+    const gfx_rect_t *occluders,
+    size_t occluder_count,
+    bool visible)
+{
+    _surface_store_t *store;
+    hal_lock_acquire(&_screen_lock);
+    _surface_t *surface = _acquire(core, number, &store);
+    if (surface == NULL) {
+        hal_lock_release(&_screen_lock);
+        return;
+    }
+    ogd_document_t *doc = surface->document;
+    if (doc == NULL || store->screen == NULL) {
+        hal_lock_release(&_surface_lock);
+        hal_lock_release(&_screen_lock);
+        return;
+    }
+    if (!visible || (doc->root->header.flags & OGD_NODE_FLAG_HIDDEN) != 0 || viewport.width <= 0
+        || viewport.height <= 0) {
+        _clear_viewports(doc->root);
+        hal_lock_release(&_surface_lock);
+        hal_lock_release(&_screen_lock);
+        return;
+    }
+
+    mem_arena_temp_t temp = mem_arena_temp_begin(&store->scratch);
+    _ogd_box_t *boxes
+        = ogd_document_layout(&store->scratch, doc, _layout_viewport(surface, viewport), viewport);
+    if (boxes != NULL) {
+        const display_settings_t *display = &store->screen->display;
+        gfx_rect_t screen_bounds = {0, 0, (int) display->width, (int) display->height};
+        for (uint32_t i = 0; i < doc->count; ++i) {
+            _ogd_node_t *node = boxes[i].node;
+            if (node->header.type != OGD_NODE_VIEWPORT)
+                continue;
+            bool hidden = (node->header.flags & OGD_NODE_FLAG_HIDDEN) != 0;
+            for (const _ogd_node_t *p = node->parent; p != NULL && !hidden; p = p->parent)
+                hidden = (p->header.flags & OGD_NODE_FLAG_HIDDEN) != 0;
+            if (hidden || boxes[i].inner.width <= 0 || boxes[i].inner.height <= 0) {
+                node->visible_count = 0;
+                node->viewport_valid = false;
+                node->viewport_clean = false;
+                continue;
+            }
+            gfx_rect_t content = boxes[i].inner;
+            gfx_rect_t clipped = gui_rect_intersect(content, boxes[i].clip);
+            gfx_rect_t screen_rect
+                = gui_rect_intersect(_ui_to_screen(clipped, display->scale), screen_bounds);
+            gfx_rect_t new_rects[GUI_VIEWPORT_MAX_CLIPS];
+            uint32_t new_count = _compute_visible_rects(
+                screen_rect, occluders, occluder_count, new_rects, GUI_VIEWPORT_MAX_CLIPS);
+            bool changed
+                = !node->viewport_valid
+                  || memcmp(&node->viewport_rect, &content, sizeof(content)) != 0
+                  || node->visible_count != new_count
+                  || (new_count != 0
+                      && memcmp(node->visible_rects, new_rects, new_count * sizeof(*new_rects))
+                             != 0);
+            bool preserved = false;
+            if (changed && node->viewport_valid && node->viewport_clean
+                && content.width == node->viewport_rect.width
+                && content.height == node->viewport_rect.height && node->visible_count == 1
+                && new_count == 1) {
+                int dx = (content.x - node->viewport_rect.x) * (int) display->scale;
+                int dy = (content.y - node->viewport_rect.y) * (int) display->scale;
+                gfx_rect_t src
+                    = {new_rects[0].x - dx,
+                       new_rects[0].y - dy,
+                       new_rects[0].width,
+                       new_rects[0].height};
+                gfx_rect_t old_r = node->visible_rects[0];
+                if (src.x >= old_r.x && src.y >= old_r.y
+                    && src.x + src.width <= old_r.x + old_r.width
+                    && src.y + src.height <= old_r.y + old_r.height) {
+                    gfx_copy_rect(
+                        store->screen,
+                        src.x,
+                        src.y,
+                        new_rects[0].x,
+                        new_rects[0].y,
+                        new_rects[0].width,
+                        new_rects[0].height);
+                    preserved = true;
+                }
+            }
+            node->viewport_rect = content;
+            node->visible_count = new_count;
+            if (new_count != 0)
+                memcpy(node->visible_rects, new_rects, new_count * sizeof(*new_rects));
+            node->viewport_valid = true;
+            if (changed && !preserved) {
+                node->viewport_clean = false;
+                if (new_count > 0)
+                    _emit_expose(
+                        surface, display, node, (gfx_rect_t){0, 0, content.width, content.height});
+            }
+        }
+    }
+    mem_arena_temp_end(temp);
+    hal_lock_release(&_surface_lock);
+    hal_lock_release(&_screen_lock);
+}
+
+static void _expose_damage_node(
+    _surface_t *surface,
+    const display_settings_t *display,
+    const _ogd_node_t *node,
+    gfx_rect_t screen_damage)
+{
+    if (node == NULL)
+        return;
+    if (node->header.type == OGD_NODE_VIEWPORT && node->viewport_valid && node->visible_count > 0) {
+        gfx_rect_t hit = {0};
+        for (uint32_t i = 0; i < node->visible_count; ++i) {
+            gfx_rect_t part = gui_rect_intersect(node->visible_rects[i], screen_damage);
+            if (part.width <= 0 || part.height <= 0)
+                continue;
+            if (hit.width == 0)
+                hit = part;
+            else
+                gui_rect_union(&hit, &part);
+        }
+        if (hit.width > 0 && hit.height > 0) {
+            int scale = (int) display->scale;
+            int x0 = hit.x / scale - node->viewport_rect.x;
+            int y0 = hit.y / scale - node->viewport_rect.y;
+            int x1 = (hit.x + hit.width + scale - 1) / scale - node->viewport_rect.x;
+            int y1 = (hit.y + hit.height + scale - 1) / scale - node->viewport_rect.y;
+            if (x0 < 0)
+                x0 = 0;
+            if (y0 < 0)
+                y0 = 0;
+            if (x1 > node->viewport_rect.width)
+                x1 = node->viewport_rect.width;
+            if (y1 > node->viewport_rect.height)
+                y1 = node->viewport_rect.height;
+            if (x1 > x0 && y1 > y0)
+                _emit_expose(surface, display, node, (gfx_rect_t){x0, y0, x1 - x0, y1 - y0});
+        }
+    }
+    for (const _ogd_node_t *child = node->first_child; child != NULL; child = child->next_sibling)
+        _expose_damage_node(surface, display, child, screen_damage);
+}
+
+void gui_surface_expose_damage(core_t *core, uint32_t number, gfx_rect_t screen_damage)
+{
+    _surface_store_t *store;
+    _surface_t *surface = _acquire(core, number, &store);
+    if (surface == NULL)
+        return;
+    if (surface->document != NULL && store->screen != NULL)
+        _expose_damage_node(surface, &store->screen->display, surface->document->root, screen_damage);
+    hal_lock_release(&_surface_lock);
+}
+
+static size_t _collect_clean_node(
+    const _ogd_node_t *node, gfx_rect_t *out_rects, size_t count, size_t capacity)
+{
+    if (node == NULL)
+        return count;
+    if (node->header.type == OGD_NODE_VIEWPORT && node->viewport_valid && node->viewport_clean) {
+        for (uint32_t i = 0; i < node->visible_count && count < capacity; ++i)
+            out_rects[count++] = node->visible_rects[i];
+    }
+    for (const _ogd_node_t *child = node->first_child; child != NULL; child = child->next_sibling)
+        count = _collect_clean_node(child, out_rects, count, capacity);
+    return count;
+}
+
+size_t gui_surface_clean_viewports(core_t *core, gfx_rect_t *out_rects, size_t capacity)
+{
+    _surface_store_t *store = _store(core);
+    size_t count = 0;
+    if (store == NULL || out_rects == NULL || capacity == 0)
+        return 0;
+    hal_lock_acquire(&_surface_lock);
+    for (const _surface_t *surface = store->surfaces; surface != NULL; surface = surface->next)
+        if (surface->document != NULL)
+            count = _collect_clean_node(surface->document->root, out_rects, count, capacity);
+    hal_lock_release(&_surface_lock);
+    return count;
+}
+
+bool gui_surface_take_flush(core_t *core, _gui_damage_t *out_flush)
+{
+    _surface_store_t *store = _store(core);
+    if (store == NULL || out_flush == NULL)
+        return false;
+    hal_lock_acquire(&_surface_lock);
+    *out_flush = store->flush;
+    store->flush.count = 0;
+    store->flush.full = false;
+    hal_lock_release(&_surface_lock);
+    return out_flush->full || out_flush->count > 0;
 }
 
 bool gui_surface_spawn(vm_task_t *creator, core_rsrc_handle_t package, uint32_t *number)
@@ -591,16 +1364,17 @@ bool gui_surface_create_native(
     uint32_t count = text_size == 0 ? 1u : 2u;
     const uint32_t prefix[] = {OGD_ANONYMOUS, OGD_APPEND, OGD_MAGIC, count};
     const ogd_node_t nodes[] = {
-        {.type = OGD_NODE_COLUMN,
+        {.type = OGD_NODE_BOX,
+         .flags = OGD_NODE_FLAG_VERTICAL,
          .child_count = count - 1u,
          .padding = 10,
-         .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100, 0},
-         .height = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100, 0},
+         .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100},
+         .height = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100},
          .label_size = title_size},
         {.type = OGD_NODE_TEXT,
          .flags = OGD_NODE_FLAG_WRAP,
-         .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100, 0},
-         .height = {OGD_SEMANTIC_SIZE_TEXT, 0, 100},
+         .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100},
+         .height = {OGD_SEMANTIC_SIZE_AUTO, 0},
          .label_size = text_size},
     };
     uint32_t root_size = sizeof(ogd_node_t) + sizeof(ogd_layout_data_t);
@@ -689,15 +1463,6 @@ bool gui_surface_snapshot(
     }
     hal_lock_release(&_surface_lock);
     return true;
-}
-
-static gfx_rect_t _layout_viewport(const _surface_t *surface, gfx_rect_t viewport)
-{
-    if (surface->presented && (surface->info.flags & GUI_SURFACE_RESIZABLE) == 0) {
-        viewport.width = (int) surface->info.width;
-        viewport.height = (int) surface->info.height;
-    }
-    return viewport;
 }
 
 static _ogd_scroll_t _root_scroll(const _ogd_node_t *root, const _ogd_box_t *box, _ogd_axis_t axis)

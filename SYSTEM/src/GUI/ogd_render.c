@@ -115,7 +115,7 @@ static _ogd_text_t _text(const _ogd_node_t *node)
             .wrap = (flags & OGD_NODE_FLAG_WRAP) != 0,
             .password = (flags & OGD_NODE_FLAG_PASSWORD) != 0};
     if (node->parent == NULL || node->header.label_size == 0
-        || (type != OGD_NODE_CONTAINER && type != OGD_NODE_TEXT && type != OGD_NODE_BUTTON
+        || (type != OGD_NODE_BOX && type != OGD_NODE_TEXT && type != OGD_NODE_BUTTON
             && type != OGD_NODE_CHECKBOX))
         return (_ogd_text_t){0};
     return (_ogd_text_t){
@@ -148,8 +148,7 @@ static int _inset(const _ogd_node_t *node)
 
 static int _caption(const _ogd_node_t *node)
 {
-    return node->header.type == OGD_NODE_CONTAINER && node->parent != NULL
-                   && node->header.label_size != 0
+    return node->header.type == OGD_NODE_BOX && node->parent != NULL && node->header.label_size != 0
                ? GFX_TEXT_HEIGHT + OGD_CAPTION_GAP
                : 0;
 }
@@ -175,7 +174,7 @@ static int _text_preferred(const _ogd_node_t *node, _ogd_box_t *box, _ogd_axis_t
     bool vertical = (node->header.flags & OGD_NODE_FLAG_VERTICAL) != 0;
     int size = 0, decoration = _decoration(type, axis);
     uint32_t at;
-    if (type == OGD_NODE_SLIDER || type == OGD_NODE_PROGRESS)
+    if (type == OGD_NODE_SLIDER)
         return (vertical ? axis == OGD_Y : axis == OGD_X) ? 48 : 12;
     if (type == OGD_NODE_SEPARATOR)
         return 1;
@@ -220,15 +219,16 @@ static bool _hidden(const _ogd_node_t *node)
 
 static bool _main_axis(const _ogd_node_t *node, _ogd_axis_t axis)
 {
-    return axis == OGD_X ? node->header.type == OGD_NODE_ROW : node->header.type == OGD_NODE_COLUMN;
+    if (node->header.type != OGD_NODE_BOX || node->header.child_count <= 1)
+        return false;
+    bool vertical = (node->header.flags & OGD_NODE_FLAG_VERTICAL) != 0;
+    return axis == OGD_Y ? vertical : !vertical;
 }
 
 static uint32_t _alignment(const _ogd_node_t *node)
 {
-    if (node->header.type == OGD_NODE_ROW || node->header.type == OGD_NODE_COLUMN)
+    if (node->header.type == OGD_NODE_BOX)
         return ogd_word(node->payload + sizeof(uint32_t));
-    if (node->header.type == OGD_NODE_CONTAINER)
-        return ogd_word(node->payload);
     return OGD_ALIGNMENT_START;
 }
 
@@ -244,28 +244,28 @@ static void _measure(_ogd_layout_t *layout, _ogd_axis_t axis)
             continue;
         if (size.type == OGD_SEMANTIC_SIZE_FIXED)
             preferred = size.value;
-        else if (size.type == OGD_SEMANTIC_SIZE_TEXT)
-            preferred = _text_preferred(node, box, axis) + 2 * _inset(node);
-        else if (size.type == OGD_SEMANTIC_SIZE_CHILDREN_SUM) {
-            bool main = _main_axis(node, axis), first = true;
-            int gap = main ? _extent(ogd_word(node->payload)) : 0;
-            for (uint32_t child = index + 1u; child < box->end; child = layout->boxes[child].end) {
-                if (_hidden(layout->boxes[child].node))
-                    continue;
-                int extent = layout->boxes[child].preferred;
-                if (main) {
-                    preferred += extent + (first ? 0 : gap);
-                    first = false;
-                } else
-                    preferred = _max((int) preferred, extent);
-            }
-            if (node->header.type == OGD_NODE_CONTAINER) {
+        else if (size.type == OGD_SEMANTIC_SIZE_AUTO) {
+            if (node->header.type == OGD_NODE_BOX) {
+                bool main = _main_axis(node, axis), first = true;
+                int gap = main ? _extent(ogd_word(node->payload)) : 0;
+                for (uint32_t child = index + 1u; child < box->end;
+                     child = layout->boxes[child].end) {
+                    if (_hidden(layout->boxes[child].node))
+                        continue;
+                    int extent = layout->boxes[child].preferred;
+                    if (main) {
+                        preferred += extent + (first ? 0 : gap);
+                        first = false;
+                    } else
+                        preferred = _max((int) preferred, extent);
+                }
                 if (axis == OGD_X)
                     preferred = _max((int) preferred, _text_preferred(node, box, axis));
                 else
                     preferred += _caption(node);
-            }
-            preferred += 2 * _inset(node);
+                preferred += 2 * _inset(node);
+            } else
+                preferred = _text_preferred(node, box, axis) + 2 * _inset(node);
         }
         box->preferred = _extent(preferred);
     }
@@ -281,11 +281,10 @@ static int _preferred(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis, i
 
 static int _protected(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis, int size)
 {
-    ogd_semantic_size_t semantic = _semantic(layout->boxes[index].node, axis);
     _ogd_box_t *box = layout->boxes + index;
     if (axis == OGD_X && box->wrap_width != 0)
         return _min(size, box->wrap_width);
-    return (int) ((int64_t) size * semantic.strictness / 100);
+    return size;
 }
 
 static void _place(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis)
@@ -298,7 +297,8 @@ static void _place(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis)
     int lead = _inset(node) + (axis == OGD_Y ? _caption(node) : 0),
         gap = main ? _extent(ogd_word(node->payload)) : 0;
     int available = _max(0, parent->size[axis] - lead - _inset(node));
-    int64_t preferred = 0, flex = 0, overflow, cumulative = 0, removed = 0;
+    int64_t preferred = 0, flex = 0, overflow = 0, cumulative = 0, removed = 0;
+    int max_cross = 0;
     int cursor = _position((int64_t) parent->position[axis] + lead);
     for (child = index + 1u; child < parent->end; child = layout->boxes[child].end) {
         _ogd_box_t *box = layout->boxes + child;
@@ -310,17 +310,32 @@ static void _place(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis)
             preferred += size + (first ? 0 : gap);
             flex += size - minimum;
             first = false;
-        } else if (!scroll && size > available)
-            size = _max(available, minimum);
-        else if (
-            alignment == OGD_ALIGNMENT_STRETCH
-            && _semantic(layout->boxes[child].node, axis).type != OGD_SEMANTIC_SIZE_FIXED)
-            size = _max(size, available);
+        } else {
+            if (!scroll && size > available)
+                size = _max(available, minimum);
+            else if (
+                alignment == OGD_ALIGNMENT_STRETCH
+                && _semantic(layout->boxes[child].node, axis).type != OGD_SEMANTIC_SIZE_FIXED)
+                size = _max(size, available);
+            if (size > max_cross)
+                max_cross = size;
+        }
         box->size[axis] = size;
     }
-    overflow = preferred > available ? preferred - available : 0;
-    if (overflow > flex)
-        overflow = flex;
+    if (main) {
+        if (scroll && preferred > available) {
+            parent->scroll_max[axis] = _extent(preferred - available);
+            cursor = _position(
+                (int64_t) cursor - _min(node->scroll[axis], parent->scroll_max[axis]));
+        } else if (preferred > available) {
+            overflow = preferred - available;
+            if (overflow > flex)
+                overflow = flex;
+        }
+    } else if (scroll && max_cross > available) {
+        parent->scroll_max[axis] = max_cross - available;
+        cursor = _position((int64_t) cursor - _min(node->scroll[axis], parent->scroll_max[axis]));
+    }
     for (child = index + 1u; child < parent->end; child = layout->boxes[child].end) {
         _ogd_box_t *box = layout->boxes + child;
         if (_hidden(layout->boxes[child].node))
@@ -336,11 +351,8 @@ static void _place(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis)
             cursor = _position((int64_t) cursor + box->size[axis] + gap);
         } else {
             int slack = available - box->size[axis];
-            if (scroll && slack < 0) {
-                parent->scroll_max[axis] = -slack;
-                cursor -= _min(node->scroll[axis], -slack);
+            if (scroll && slack < 0)
                 slack = 0;
-            }
             int offset = alignment == OGD_ALIGNMENT_END      ? slack
                          : alignment == OGD_ALIGNMENT_CENTER ? slack / 2
                                                              : 0;
@@ -657,7 +669,7 @@ static void _draw_range(
 {
     if (rect.width <= 0 || rect.height <= 0)
         return;
-    bool slider = node->header.type == OGD_NODE_SLIDER;
+    bool slider = (node->header.flags & OGD_NODE_FLAG_READ_ONLY) == 0;
     bool vertical = (node->header.flags & OGD_NODE_FLAG_VERTICAL) != 0;
     if (!slider) {
         gfx_draw_rect(fb, rect.x, rect.y, rect.width, rect.height, fg, 1);
@@ -708,7 +720,7 @@ static void _paint(const _ogd_layout_t *layout, gfx_framebuffer_t *fb, uint32_t 
     gfx_rect_t inner = box->inner;
     _ogd_text_t text = _text(node);
     switch (type) {
-    case OGD_NODE_CONTAINER:
+    case OGD_NODE_BOX:
         if (text.size != 0) {
             gfx_rect_t caption = inner;
             caption.height = _min(inner.height, GFX_TEXT_HEIGHT);
@@ -743,7 +755,6 @@ static void _paint(const _ogd_layout_t *layout, gfx_framebuffer_t *fb, uint32_t 
         _draw_checkbox(fb, node, inner, fg, bg, hovered, has_focus);
         break;
     case OGD_NODE_SLIDER:
-    case OGD_NODE_PROGRESS:
         _draw_range(fb, node, inner, fg, bg, hovered || has_focus || doc->pressed == node);
         break;
     case OGD_NODE_SEPARATOR:

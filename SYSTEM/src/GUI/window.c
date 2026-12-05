@@ -1174,21 +1174,57 @@ static void _update_surface_pointer(_desktop_t *desktop, _ogd_pointer_phase_t ph
         desktop->pointer_capture = 0;
 }
 
+static gfx_rect_t _scale_rect(gfx_rect_t rect, uint32_t scale)
+{
+    return (gfx_rect_t){
+        rect.x * (int) scale,
+        rect.y * (int) scale,
+        rect.width * (int) scale,
+        rect.height * (int) scale};
+}
+
 void gui_window_present(_desktop_t *desktop)
 {
     int focused = desktop->open_menu == MENUBAR_MENU_NONE ? gui_window_focused(desktop) : -1;
+    uint32_t scale = desktop->screen.display.scale;
+    int top_bar = _window_desktop_top(&desktop->screen);
     for (int i = 0; i < desktop->window_count; ++i) {
         const _gui_window_t *window = desktop->windows + i;
         gfx_rect_t viewport = _window_layout(window).viewport;
+        gfx_rect_t occluders[64];
+        size_t occluder_count = 0;
+        if (top_bar > 0 && occluder_count < sizeof(occluders) / sizeof(occluders[0]))
+            occluders[occluder_count++]
+                = _scale_rect((gfx_rect_t){0, 0, desktop->screen.ui_width, top_bar}, scale);
+        if (desktop->open_menu != MENUBAR_MENU_NONE
+            && occluder_count < sizeof(occluders) / sizeof(occluders[0]))
+            occluders[occluder_count++] = (gfx_rect_t){
+                0, 0, (int) desktop->screen.display.width, (int) desktop->screen.display.height};
+        if (window->menu_open && occluder_count < sizeof(occluders) / sizeof(occluders[0]))
+            occluders[occluder_count++] = _scale_rect(_window_menu_rect(window), scale);
+        for (int j = i + 1; j < desktop->window_count; ++j) {
+            const _gui_window_t *above = desktop->windows + j;
+            if (!above->minimized && occluder_count < sizeof(occluders) / sizeof(occluders[0]))
+                occluders[occluder_count++] = _scale_rect(
+                    (gfx_rect_t){above->x, above->y, above->width, above->height}, scale);
+        }
         for (int tab = 0; tab < window->tab_count; ++tab) {
             uint32_t flags = 0;
-            if (!window->minimized && tab == window->active_tab && viewport.width > 0
-                && viewport.height > 0) {
+            bool visible = !window->minimized && tab == window->active_tab && viewport.width > 0
+                           && viewport.height > 0;
+            if (visible) {
                 flags = GUI_SURFACE_VISIBLE;
                 if (i == focused && !window->menu_open)
                     flags |= GUI_SURFACE_FOCUSED;
             }
             gui_surface_present(desktop->client.core, window->tabs[tab].number, viewport, flags);
+            gui_surface_sync_viewports(
+                desktop->client.core,
+                window->tabs[tab].number,
+                viewport,
+                occluders,
+                occluder_count,
+                visible);
         }
     }
     if (!desktop->pointer_pressed)

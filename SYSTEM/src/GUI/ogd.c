@@ -32,21 +32,22 @@ typedef struct
     uint32_t flags;
 } _ogd_type_t;
 
-static const _ogd_type_t _types[OGD_NODE_SEPARATOR + 1] = {
-    [OGD_NODE_COLUMN] = {sizeof(ogd_layout_data_t), OGD_MAX_NODES, 0},
-    [OGD_NODE_ROW] = {sizeof(ogd_layout_data_t), OGD_MAX_NODES, 0},
-    [OGD_NODE_CONTAINER] = {sizeof(ogd_container_data_t), 1, OGD_NODE_FLAG_SCROLLABLE},
+static const _ogd_type_t _types[OGD_NODE_VIEWPORT + 1] = {
+    [OGD_NODE_BOX]
+    = {sizeof(ogd_layout_data_t), OGD_MAX_NODES, OGD_NODE_FLAG_VERTICAL | OGD_NODE_FLAG_SCROLLABLE},
     [OGD_NODE_TEXT] = {.flags = OGD_NODE_FLAG_WRAP | OGD_NODE_FLAG_CENTER_TEXT},
     [OGD_NODE_CHECKBOX] = {.data_size = sizeof(ogd_checkbox_data_t)},
     [OGD_NODE_TEXT_INPUT]
     = {.data_size = sizeof(ogd_text_input_data_t),
        .flags = OGD_NODE_FLAG_MULTILINE | OGD_NODE_FLAG_READ_ONLY},
-    [OGD_NODE_SLIDER] = {.data_size = sizeof(ogd_range_data_t), .flags = OGD_NODE_FLAG_VERTICAL},
-    [OGD_NODE_PROGRESS] = {.data_size = sizeof(ogd_range_data_t), .flags = OGD_NODE_FLAG_VERTICAL},
+    [OGD_NODE_SLIDER]
+    = {.data_size = sizeof(ogd_range_data_t),
+       .flags = OGD_NODE_FLAG_VERTICAL | OGD_NODE_FLAG_READ_ONLY},
     [OGD_NODE_SEPARATOR] = {.flags = OGD_NODE_FLAG_VERTICAL},
+    [OGD_NODE_VIEWPORT] = {0},
 };
 
-static bool _valid_utf8(const uint8_t *bytes, uint32_t size)
+bool ogd_valid_utf8(const uint8_t *bytes, uint32_t size)
 {
     while (size != 0) {
         uint32_t lead = *bytes++, continuation;
@@ -73,7 +74,7 @@ static bool _valid_utf8(const uint8_t *bytes, uint32_t size)
 
 static bool _valid_size(ogd_semantic_size_t size)
 {
-    if (size.strictness > 100 || size.type > OGD_SEMANTIC_SIZE_TEXT)
+    if (size.type > OGD_SEMANTIC_SIZE_AUTO)
         return false;
     if (size.type == OGD_SEMANTIC_SIZE_FIXED)
         return true;
@@ -87,13 +88,8 @@ static core_status_t _type_data_size(
     if (available < size)
         return CORE_ERROR_INVALID_ARGUMENT;
     switch (type) {
-    case OGD_NODE_COLUMN:
-    case OGD_NODE_ROW:
+    case OGD_NODE_BOX:
         if (ogd_word(data + 4u) > OGD_ALIGNMENT_STRETCH)
-            return CORE_ERROR_INVALID_ARGUMENT;
-        break;
-    case OGD_NODE_CONTAINER:
-        if (ogd_word(data) > OGD_ALIGNMENT_STRETCH)
             return CORE_ERROR_INVALID_ARGUMENT;
         break;
     case OGD_NODE_CHECKBOX:
@@ -106,12 +102,11 @@ static core_status_t _type_data_size(
         if (text_size > OGD_MAX_STRING_BYTES)
             return CORE_ERROR_OUT_OF_RANGE;
         size += ogd_padded_size(text_size);
-        if (available < size || !_valid_utf8(text, text_size))
+        if (available < size || !ogd_valid_utf8(text, text_size))
             return CORE_ERROR_INVALID_ARGUMENT;
         break;
     }
-    case OGD_NODE_SLIDER:
-    case OGD_NODE_PROGRESS: {
+    case OGD_NODE_SLIDER: {
         int64_t minimum = ogd_signed_word(data), maximum = ogd_signed_word(data + 4u);
         int64_t current = ogd_signed_word(data + 8u);
         if (current < minimum || current > maximum || ogd_signed_word(data + 12u) <= 0)
@@ -137,6 +132,11 @@ static _ogd_node_t *_find(_ogd_node_t *root, const _ogd_node_t *excluded, uint32
             return found;
     }
     return NULL;
+}
+
+_ogd_node_t *ogd_find_node(_ogd_node_t *root, uint32_t id)
+{
+    return _find(root, NULL, id);
 }
 
 static uint32_t _subtree_count(const _ogd_node_t *root)
@@ -188,7 +188,7 @@ static core_status_t _read_node(_ogd_reader_t *reader, _ogd_record_t *record)
     reader->bytes += sizeof(*header);
     reader->size -= sizeof(*header);
     reader->nodes_left--;
-    if (header->type < OGD_NODE_COLUMN || header->type > OGD_NODE_SEPARATOR)
+    if (header->type < OGD_NODE_BOX || header->type > OGD_NODE_VIEWPORT)
         return CORE_ERROR_INVALID_ARGUMENT;
     flags = _types[header->type].flags | OGD_NODE_FLAG_HIDDEN | OGD_NODE_FLAG_DISABLED;
     if (header->type == OGD_NODE_TEXT_INPUT)
@@ -207,7 +207,7 @@ static core_status_t _read_node(_ogd_reader_t *reader, _ogd_record_t *record)
         return status;
     label_size = ogd_padded_size(header->label_size);
     if (label_size > reader->size - record->data_size
-        || !_valid_utf8(record->data + record->data_size, header->label_size))
+        || !ogd_valid_utf8(record->data + record->data_size, header->label_size))
         return CORE_ERROR_INVALID_ARGUMENT;
     reader->bytes += record->data_size + label_size;
     reader->size -= record->data_size + label_size;
@@ -304,8 +304,9 @@ bool ogd_focusable(const _ogd_node_t *node)
     case OGD_NODE_BUTTON:
     case OGD_NODE_CHECKBOX:
     case OGD_NODE_TEXT_INPUT:
-    case OGD_NODE_SLIDER:
         return _enabled(node);
+    case OGD_NODE_SLIDER:
+        return (node->header.flags & OGD_NODE_FLAG_READ_ONLY) == 0 && _enabled(node);
     default:
         return false;
     }
@@ -532,7 +533,6 @@ static core_status_t _get_value(
     switch (node->header.type) {
     case OGD_NODE_CHECKBOX:
     case OGD_NODE_SLIDER:
-    case OGD_NODE_PROGRESS:
         size = node->data_size;
         break;
     case OGD_NODE_TEXT_INPUT:

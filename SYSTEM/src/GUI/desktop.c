@@ -62,17 +62,11 @@ static bool _read_input(_desktop_t *desktop, core_rsrc_handle_t handle)
     if (core_rsrc_call(&desktop->client, &request, &result, &desktop->frame) != CORE_OK)
         return false;
     if (handle == desktop->mouse) {
-        int old_x = desktop->pointer_x, old_y = desktop->pointer_y;
         const input_mouse_event_t *events = result.bytes;
         for (i = 0;
              i < result.byte_count / sizeof(*events) && core_is_running(desktop->client.core);
              ++i)
             gui_window_input(desktop, events[i]);
-        if (old_x != desktop->pointer_x || old_y != desktop->pointer_y) {
-            gui_render_damage_ui(desktop, old_x, old_y, CURSOR_SIZE, CURSOR_SIZE);
-            gui_render_damage_ui(
-                desktop, desktop->pointer_x, desktop->pointer_y, CURSOR_SIZE, CURSOR_SIZE);
-        }
     } else {
         const input_key_event_t *events = result.bytes;
         for (i = 0; i < result.byte_count / sizeof(*events); ++i)
@@ -160,12 +154,14 @@ bool gui_desktop_launch(core_t *core, const char *display_path)
     if (gui_surface_mount(&desktop.client, desktop.screen.ui_width, desktop.screen.ui_height)
         != CORE_OK)
         goto cleanup;
+    gui_surface_set_screen(core, &desktop.screen);
     gui_desktop_open_app(&desktop, GUI_ABOUT_PATH, "Files", NULL);
     success = _desktop_loop(&desktop);
     gui_surface_unmount(core);
 cleanup:
     core_rsrc_task_destroy(&desktop.client);
     mem_arena_deinit(&desktop.frame);
+    mem_free(core_allocator(core), desktop.cursor_under, desktop.cursor_under_size);
     mem_free(core_allocator(core), desktop.transfer, desktop.transfer_size);
     mem_free(
         core_allocator(core),

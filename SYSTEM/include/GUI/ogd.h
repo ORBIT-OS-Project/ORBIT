@@ -21,28 +21,24 @@ typedef struct
 enum {
     OGD_SEMANTIC_SIZE_FIXED = 0x00,
     OGD_SEMANTIC_SIZE_PERCENTAGE = 0x01,
-    OGD_SEMANTIC_SIZE_CHILDREN_SUM = 0x02,
-    OGD_SEMANTIC_SIZE_TEXT = 0x03,
+    OGD_SEMANTIC_SIZE_AUTO = 0x02,
 };
 
 typedef struct
 {
     uint32_t type;
     uint32_t value;
-    uint32_t strictness;
 } ogd_semantic_size_t;
 
 enum {
-    OGD_NODE_COLUMN = 0x01,
-    OGD_NODE_ROW,
-    OGD_NODE_CONTAINER,
+    OGD_NODE_BOX = 0x01,
     OGD_NODE_TEXT,
     OGD_NODE_BUTTON,
     OGD_NODE_CHECKBOX,
     OGD_NODE_TEXT_INPUT,
     OGD_NODE_SLIDER,
-    OGD_NODE_PROGRESS,
     OGD_NODE_SEPARATOR,
+    OGD_NODE_VIEWPORT,
 };
 
 enum {
@@ -96,11 +92,6 @@ typedef struct
 
 typedef struct
 {
-    uint32_t alignment;
-} ogd_container_data_t;
-
-typedef struct
-{
     uint32_t checked;
 } ogd_checkbox_data_t;
 
@@ -116,6 +107,26 @@ typedef struct
     int32_t current;
     int32_t step;
 } ogd_range_data_t;
+
+typedef struct
+{
+    uint32_t width;
+    uint32_t height;
+    uint32_t flags;
+} ogd_state_event_t;
+
+typedef struct
+{
+    uint32_t width;
+    uint32_t height;
+    uint32_t expose_x;
+    uint32_t expose_y;
+    uint32_t expose_width;
+    uint32_t expose_height;
+    uint32_t mode;
+    uint32_t bpp;
+    uint8_t format[8];
+} ogd_expose_event_t;
 
 enum {
     OGD_UPDATE_FLAGS = 1u << 0,
@@ -136,11 +147,20 @@ enum {
     OGD_EVENT_FOCUS_OUT,
     OGD_EVENT_STATE,
     OGD_EVENT_OVERFLOW,
+    OGD_EVENT_EXPOSE,
 };
 
 typedef struct
 {
     uint32_t type, id;
+    union {
+        ogd_checkbox_data_t checkbox;
+        ogd_range_data_t range;
+        ogd_text_input_data_t text_input;
+        ogd_state_event_t state;
+        ogd_expose_event_t expose;
+        uint8_t bytes[40];
+    } data;
 } ogd_event_t;
 
 #endif

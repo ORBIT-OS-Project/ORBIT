@@ -96,7 +96,7 @@ TEST("Surface document edits are atomic and enforce edit and events rights")
     _put_word(request, &size, root);
     _put_word(request, &size, OGD_APPEND);
     _put_ogd_tree(request, &size, 3);
-    _put_ogd_node(request, &size, OGD_NODE_COLUMN, 23, 2, 0, 0);
+    _put_ogd_node(request, &size, OGD_NODE_BOX, 23, 2, OGD_NODE_FLAG_VERTICAL, 0);
     _put_word(request, &size, 0);
     _put_word(request, &size, OGD_ALIGNMENT_START);
     _put_ogd_node(request, &size, OGD_NODE_CHECKBOX, id, 0, 0, 0);
@@ -165,7 +165,8 @@ TEST("Surface document edits are atomic and enforce edit and events rights")
     size = 0;
     _put_word(request, &size, OGD_UPDATE_FLAGS);
     _put_ogd_tree(request, &size, 1);
-    _put_ogd_node(request, &size, OGD_NODE_COLUMN, 0, 0, OGD_NODE_FLAG_DISABLED, 0);
+    _put_ogd_node(
+        request, &size, OGD_NODE_BOX, 0, 0, OGD_NODE_FLAG_DISABLED | OGD_NODE_FLAG_VERTICAL, 0);
     _put_word(request, &size, 0);
     _put_word(request, &size, 0);
     assert(_edit_document(&task, edit, GUI_SURFACE_OP_UPDATE, request, size) == CORE_OK);
@@ -191,7 +192,7 @@ TEST("Surface document validation rejects malformed trees")
     _put_word(request, &size, root);
     _put_word(request, &size, 0);
     _put_ogd_tree(request, &size, 3);
-    _put_ogd_node(request, &size, OGD_NODE_ROW, 0, 2, 0, 0);
+    _put_ogd_node(request, &size, OGD_NODE_BOX, 0, 2, 0, 0);
     _put_word(request, &size, 0);
     _put_word(request, &size, 0);
     _put_ogd_node(request, &size, OGD_NODE_BUTTON, id, 0, 0, 0);
@@ -214,7 +215,7 @@ TEST("Surface document validation rejects malformed trees")
     _destroy(&task);
 }
 
-TEST("OGD shrinks row children proportionally and clips scrollable overflow")
+TEST("OGD lays out box children and clips scrollable overflow")
 {
     ogd_document_t *document = NULL;
     _ogd_events_t events = {0};
@@ -233,11 +234,12 @@ TEST("OGD shrinks row children proportionally and clips scrollable overflow")
         request,
         &size,
         (ogd_node_t){
-            .type = OGD_NODE_COLUMN,
+            .type = OGD_NODE_BOX,
+            .flags = OGD_NODE_FLAG_VERTICAL,
             .child_count = 2,
             .padding = 2,
-            .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100, 0},
-            .height = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100, 0},
+            .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100},
+            .height = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100},
         });
     _put_word(request, &size, 0);
     _put_word(request, &size, OGD_ALIGNMENT_START);
@@ -245,10 +247,10 @@ TEST("OGD shrinks row children proportionally and clips scrollable overflow")
         request,
         &size,
         (ogd_node_t){
-            .type = OGD_NODE_ROW,
+            .type = OGD_NODE_BOX,
             .child_count = 3,
-            .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100, 0},
-            .height = {OGD_SEMANTIC_SIZE_FIXED, 8, 0},
+            .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100},
+            .height = {OGD_SEMANTIC_SIZE_FIXED, 8},
         });
     _put_word(request, &size, 2);
     _put_word(request, &size, OGD_ALIGNMENT_END);
@@ -257,40 +259,41 @@ TEST("OGD shrinks row children proportionally and clips scrollable overflow")
         &size,
         (ogd_node_t){
             .type = OGD_NODE_TEXT,
-            .width = {OGD_SEMANTIC_SIZE_FIXED, 24, 50},
-            .height = {OGD_SEMANTIC_SIZE_FIXED, 4, 0}});
+            .width = {OGD_SEMANTIC_SIZE_FIXED, 14},
+            .height = {OGD_SEMANTIC_SIZE_FIXED, 4}});
     _put_layout_node(
         request,
         &size,
         (ogd_node_t){
             .type = OGD_NODE_TEXT,
-            .width = {OGD_SEMANTIC_SIZE_FIXED, 100, 0},
-            .height = {OGD_SEMANTIC_SIZE_FIXED, 4, 0},
+            .width = {OGD_SEMANTIC_SIZE_FIXED, 100},
+            .height = {OGD_SEMANTIC_SIZE_FIXED, 4},
             .flags = OGD_NODE_FLAG_HIDDEN});
     _put_layout_node(
         request,
         &size,
         (ogd_node_t){
             .type = OGD_NODE_TEXT,
-            .width = {OGD_SEMANTIC_SIZE_FIXED, 24, 0},
-            .height = {OGD_SEMANTIC_SIZE_FIXED, 4, 0}});
+            .width = {OGD_SEMANTIC_SIZE_FIXED, 12},
+            .height = {OGD_SEMANTIC_SIZE_FIXED, 4}});
     _put_layout_node(
         request,
         &size,
         (ogd_node_t){
-            .type = OGD_NODE_CONTAINER,
+            .type = OGD_NODE_BOX,
             .child_count = 1,
             .flags = OGD_NODE_FLAG_SCROLLABLE,
-            .width = {OGD_SEMANTIC_SIZE_FIXED, 12, 0},
-            .height = {OGD_SEMANTIC_SIZE_FIXED, 8, 0}});
+            .width = {OGD_SEMANTIC_SIZE_FIXED, 12},
+            .height = {OGD_SEMANTIC_SIZE_FIXED, 8}});
+    _put_word(request, &size, 0);
     _put_word(request, &size, OGD_ALIGNMENT_START);
     _put_layout_node(
         request,
         &size,
         (ogd_node_t){
             .type = OGD_NODE_TEXT,
-            .width = {OGD_SEMANTIC_SIZE_FIXED, 24, 0},
-            .height = {OGD_SEMANTIC_SIZE_FIXED, 8, 0}});
+            .width = {OGD_SEMANTIC_SIZE_FIXED, 24},
+            .height = {OGD_SEMANTIC_SIZE_FIXED, 8}});
     assert(
         ogd_document_control(
             &heap, &nodes, NULL, &document, &events, GUI_SURFACE_OP_ATTACH, request, size, 0, NULL, NULL)
@@ -298,7 +301,7 @@ TEST("OGD shrinks row children proportionally and clips scrollable overflow")
 
     _ogd_box_t *boxes = ogd_document_layout(_scratch(), document, viewport, viewport);
     assert(boxes != NULL);
-    assert(boxes[2].area.width == 18 && boxes[4].area.width == 12);
+    assert(boxes[2].area.width == 14 && boxes[4].area.width == 12);
     assert(boxes[2].area.x == boxes[1].inner.x);
     assert(boxes[4].area.x == boxes[2].area.x + boxes[2].area.width + 2);
     assert(boxes[3].clip.width == 0 && boxes[3].clip.height == 0);
@@ -329,11 +332,12 @@ TEST("OGD reflows wrapped text when its resolved width changes")
         request,
         &size,
         (ogd_node_t){
-            .type = OGD_NODE_COLUMN,
+            .type = OGD_NODE_BOX,
+            .flags = OGD_NODE_FLAG_VERTICAL,
             .child_count = 1,
             .label_size = 4,
-            .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100, 0},
-            .height = {OGD_SEMANTIC_SIZE_CHILDREN_SUM, 0, 0}});
+            .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100},
+            .height = {OGD_SEMANTIC_SIZE_AUTO, 0}});
     _put_word(request, &size, 0);
     _put_word(request, &size, OGD_ALIGNMENT_START);
     memcpy(request + size, "Wrap", 4);
@@ -346,8 +350,8 @@ TEST("OGD reflows wrapped text when its resolved width changes")
             .id = 10,
             .flags = OGD_NODE_FLAG_WRAP,
             .label_size = sizeof(label) - 1,
-            .width = {OGD_SEMANTIC_SIZE_FIXED, (uint32_t) word_width, 0},
-            .height = {OGD_SEMANTIC_SIZE_TEXT, 0, 0}});
+            .width = {OGD_SEMANTIC_SIZE_FIXED, (uint32_t) word_width},
+            .height = {OGD_SEMANTIC_SIZE_AUTO, 0}});
     memcpy(request + size, label, sizeof(label) - 1);
     size += sizeof(label) - 1;
     assert(
@@ -369,8 +373,7 @@ TEST("OGD reflows wrapped text when its resolved width changes")
     _put_layout_node(
         request,
         &size,
-        (ogd_node_t){
-            .type = OGD_NODE_TEXT, .id = 10, .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100, 0}});
+        (ogd_node_t){.type = OGD_NODE_TEXT, .id = 10, .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100}});
     assert(
         ogd_document_control(
             &heap, &nodes, NULL, &document, &events, GUI_SURFACE_OP_UPDATE, request, size, 0, NULL, NULL)
@@ -400,31 +403,34 @@ TEST("OGD routes captured pointer and keyboard input through clipped controls")
         request,
         &size,
         (ogd_node_t){
-            .type = OGD_NODE_COLUMN,
+            .type = OGD_NODE_BOX,
+            .flags = OGD_NODE_FLAG_VERTICAL,
             .child_count = 3,
-            .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100, 0},
-            .height = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100, 0}});
+            .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100},
+            .height = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100}});
     _put_word(request, &size, 0);
     _put_word(request, &size, OGD_ALIGNMENT_START);
     _put_layout_node(
         request,
         &size,
         (ogd_node_t){
-            .type = OGD_NODE_CONTAINER,
+            .type = OGD_NODE_BOX,
             .child_count = 1,
-            .flags = OGD_NODE_FLAG_SCROLLABLE,
-            .width = {OGD_SEMANTIC_SIZE_FIXED, 40, 100},
-            .height = {OGD_SEMANTIC_SIZE_FIXED, 16, 100}});
+            .flags = OGD_NODE_FLAG_SCROLLABLE | OGD_NODE_FLAG_VERTICAL,
+            .width = {OGD_SEMANTIC_SIZE_FIXED, 40},
+            .height = {OGD_SEMANTIC_SIZE_FIXED, 16}});
+    _put_word(request, &size, 0);
     _put_word(request, &size, OGD_ALIGNMENT_START);
     _put_layout_node(
         request,
         &size,
         (ogd_node_t){
-            .type = OGD_NODE_COLUMN,
+            .type = OGD_NODE_BOX,
+            .flags = OGD_NODE_FLAG_VERTICAL,
             .child_count = 1,
             .padding = 20,
-            .width = {OGD_SEMANTIC_SIZE_FIXED, 60, 100},
-            .height = {OGD_SEMANTIC_SIZE_FIXED, 60, 100}});
+            .width = {OGD_SEMANTIC_SIZE_FIXED, 60},
+            .height = {OGD_SEMANTIC_SIZE_FIXED, 60}});
     _put_word(request, &size, 0);
     _put_word(request, &size, OGD_ALIGNMENT_START);
     _put_layout_node(
@@ -433,8 +439,8 @@ TEST("OGD routes captured pointer and keyboard input through clipped controls")
         (ogd_node_t){
             .type = OGD_NODE_CHECKBOX,
             .id = 11,
-            .width = {OGD_SEMANTIC_SIZE_FIXED, 20, 100},
-            .height = {OGD_SEMANTIC_SIZE_FIXED, 20, 100}});
+            .width = {OGD_SEMANTIC_SIZE_FIXED, 20},
+            .height = {OGD_SEMANTIC_SIZE_FIXED, 20}});
     _put_word(request, &size, 0);
     _put_layout_node(
         request,
@@ -442,8 +448,8 @@ TEST("OGD routes captured pointer and keyboard input through clipped controls")
         (ogd_node_t){
             .type = OGD_NODE_SLIDER,
             .id = 12,
-            .width = {OGD_SEMANTIC_SIZE_FIXED, 40, 100},
-            .height = {OGD_SEMANTIC_SIZE_FIXED, 12, 100}});
+            .width = {OGD_SEMANTIC_SIZE_FIXED, 40},
+            .height = {OGD_SEMANTIC_SIZE_FIXED, 12}});
     const uint32_t slider[] = {0, 100, 10, 5};
     for (size_t i = 0; i < sizeof(slider) / sizeof(*slider); ++i)
         _put_word(request, &size, slider[i]);
@@ -454,8 +460,8 @@ TEST("OGD routes captured pointer and keyboard input through clipped controls")
             .type = OGD_NODE_TEXT_INPUT,
             .id = 13,
             .flags = OGD_NODE_FLAG_MULTILINE,
-            .width = {OGD_SEMANTIC_SIZE_FIXED, 60, 100},
-            .height = {OGD_SEMANTIC_SIZE_FIXED, 26, 100}});
+            .width = {OGD_SEMANTIC_SIZE_FIXED, 60},
+            .height = {OGD_SEMANTIC_SIZE_FIXED, 26}});
     _put_word(request, &size, 0);
     assert(_edit_document(&task, edit, GUI_SURFACE_OP_ATTACH, request, size) == CORE_OK);
     gui_surface_present(task.core, 0, viewport, GUI_SURFACE_VISIBLE | GUI_SURFACE_FOCUSED);
@@ -517,7 +523,7 @@ TEST("OGD reports interactions and discards events from a replaced subtree")
     _put_word(request, &size, 0);
     _put_word(request, &size, OGD_APPEND);
     _put_ogd_tree(request, &size, 3);
-    _put_ogd_node(request, &size, OGD_NODE_COLUMN, 1, 2, 0, 0);
+    _put_ogd_node(request, &size, OGD_NODE_BOX, 1, 2, OGD_NODE_FLAG_VERTICAL, 0);
     _put_word(request, &size, 0);
     _put_word(request, &size, OGD_ALIGNMENT_START);
     _put_ogd_node(request, &size, OGD_NODE_BUTTON, 2, 0, 0, 0);
@@ -540,8 +546,11 @@ TEST("OGD reports interactions and discards events from a replaced subtree")
     _put_ogd_tree(request, &size, 1);
     _put_ogd_node(request, &size, OGD_NODE_BUTTON, 2, 0, 0, 0);
     assert(_edit_document(&task, edit, GUI_SURFACE_OP_REPLACE, request, size) == CORE_OK);
-    const ogd_event_t expected[]
-        = {{OGD_EVENT_FOCUS_IN, 3}, {OGD_EVENT_CHANGE, 3}, {OGD_EVENT_ACTIVATE, 3}};
+    const ogd_event_t expected[] = {
+        {.type = OGD_EVENT_FOCUS_IN, .id = 3},
+        {.type = OGD_EVENT_CHANGE, .id = 3, .data.text_input = {2}},
+        {.type = OGD_EVENT_ACTIVATE, .id = 3},
+    };
     assert(
         _control_handle(
             &task,
@@ -573,5 +582,259 @@ TEST("OGD reports interactions and discards events from a replaced subtree")
         assert(batch[i].type == OGD_EVENT_ACTIVATE && batch[i].id == id);
     assert(
         batch[OGD_EVENT_CAPACITY].type == OGD_EVENT_OVERFLOW && batch[OGD_EVENT_CAPACITY].id == 0);
+    _destroy(&task);
+}
+
+TEST("OGD viewports emit EXPOSE, clip drawing and support DRAW command streams")
+{
+    vm_task_t task;
+    core_rsrc_handle_t edit, events;
+    uint8_t fb_bytes[64u * 64u * 4u] = {0};
+    display_settings_t display = {
+        .mode = DISPLAY_MODE_TRUECOLOR,
+        .width = 64,
+        .height = 64,
+        .pitch = 64u * 4u,
+        .bpp = 32,
+        .scale = 1,
+        .format.truecolor = {16, 8, 8, 8, 0, 8, 24, 8},
+    };
+    gfx_framebuffer_t screen;
+    assert(gfx_framebuffer_init(&screen, &display, fb_bytes));
+
+    _open_test_surface(&task, &edit, &events);
+    gui_surface_set_screen(task.core, &screen);
+
+    uint8_t request[256];
+    uint32_t size = 0;
+    _put_word(request, &size, 0);
+    _put_word(request, &size, OGD_APPEND);
+    _put_ogd_tree(request, &size, 2);
+    _put_layout_node(
+        request,
+        &size,
+        (ogd_node_t){
+            .type = OGD_NODE_BOX,
+            .flags = OGD_NODE_FLAG_VERTICAL,
+            .child_count = 1,
+            .padding = 2,
+            .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100},
+            .height = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100}});
+    _put_word(request, &size, 0);
+    _put_word(request, &size, OGD_ALIGNMENT_START);
+    _put_layout_node(
+        request,
+        &size,
+        (ogd_node_t){
+            .type = OGD_NODE_VIEWPORT,
+            .id = 42,
+            .width = {OGD_SEMANTIC_SIZE_FIXED, 20},
+            .height = {OGD_SEMANTIC_SIZE_FIXED, 16}});
+    assert(_edit_document(&task, edit, GUI_SURFACE_OP_ATTACH, request, size) == CORE_OK);
+    _check_ogd_value(&task, events, 42, NULL, 0);
+
+    gfx_rect_t surface_vp = {10, 10, 40, 30};
+    gfx_rect_t occluder = {22, 12, 20, 20};
+    gui_surface_present(task.core, 0, surface_vp, GUI_SURFACE_VISIBLE | GUI_SURFACE_FOCUSED);
+    gui_surface_sync_viewports(task.core, 0, surface_vp, &occluder, 1, true);
+
+    void *output;
+    uint32_t output_size;
+    assert(
+        _control_handle(
+            &task, events, GUI_SURFACE_OP_READ_EVENTS, NULL, 0, UINT32_MAX, &output, &output_size)
+        == CORE_OK);
+    assert(output_size == 2u * sizeof(ogd_event_t));
+    ogd_event_t *evs = output;
+    assert(evs[0].type == OGD_EVENT_STATE && evs[0].data.state.width == 40);
+    assert(evs[1].type == OGD_EVENT_EXPOSE && evs[1].id == 42);
+    assert(evs[1].data.expose.width == 20 && evs[1].data.expose.height == 16);
+    assert(evs[1].data.expose.expose_x == 0 && evs[1].data.expose.expose_y == 0);
+    assert(evs[1].data.expose.expose_width == 20 && evs[1].data.expose.expose_height == 16);
+    assert(evs[1].data.expose.mode == DISPLAY_MODE_TRUECOLOR && evs[1].data.expose.bpp == 32);
+
+    uint8_t draw[256];
+    size = 0;
+    _put_word(draw, &size, 42);
+    _put_word(draw, &size, GUI_DRAW_CMD_CLIP);
+    _put_word(draw, &size, 2);
+    _put_word(draw, &size, 2);
+    _put_word(draw, &size, 10);
+    _put_word(draw, &size, 6);
+    _put_word(draw, &size, GUI_DRAW_CMD_FILL);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 20);
+    _put_word(draw, &size, 16);
+    _put_word(draw, &size, 0xff112233u);
+    _put_word(draw, &size, GUI_DRAW_CMD_CLEAR_CLIP);
+    _put_word(draw, &size, GUI_DRAW_CMD_LINE);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 3);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0xffaabbccu);
+    assert(_edit_document(&task, edit, GUI_SURFACE_OP_DRAW, draw, size) == CORE_OK);
+
+    uint32_t pixel;
+    memcpy(&pixel, fb_bytes + (14u * 64u + 14u) * 4u, 4);
+    assert(pixel == 0xff112233u);
+    memcpy(&pixel, fb_bytes + (14u * 64u + 22u) * 4u, 4);
+    assert(pixel == 0u);
+    memcpy(&pixel, fb_bytes + (12u * 64u + 12u) * 4u, 4);
+    assert(pixel == 0xffaabbccu);
+    memcpy(&pixel, fb_bytes + (12u * 64u + 16u) * 4u, 4);
+    assert(pixel == 0u);
+
+    _gui_damage_t flush;
+    assert(gui_surface_take_flush(task.core, &flush));
+    assert(flush.count > 0 || flush.full);
+
+    size = 0;
+    _put_word(draw, &size, 42);
+    _put_word(draw, &size, GUI_DRAW_CMD_FILL);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 5);
+    _put_word(draw, &size, 5);
+    _put_word(draw, &size, 0xffffffffu);
+    _put_word(draw, &size, 99u);
+    assert(
+        _edit_document(&task, edit, GUI_SURFACE_OP_DRAW, draw, size) == CORE_ERROR_INVALID_ARGUMENT);
+    memcpy(&pixel, fb_bytes + (12u * 64u + 12u) * 4u, 4);
+    assert(pixel == 0xffaabbccu);
+
+    _destroy(&task);
+}
+
+TEST("Surface images support native and 1-bit mask drawing and format invalidation")
+{
+    vm_task_t task;
+    core_rsrc_handle_t edit, events;
+    uint8_t fb_bytes[32u * 32u * 4u] = {0};
+    display_settings_t display = {
+        .mode = DISPLAY_MODE_TRUECOLOR,
+        .width = 32,
+        .height = 32,
+        .pitch = 32u * 4u,
+        .bpp = 32,
+        .scale = 1,
+        .format.truecolor = {16, 8, 8, 8, 0, 8, 24, 8},
+    };
+    gfx_framebuffer_t screen;
+    assert(gfx_framebuffer_init(&screen, &display, fb_bytes));
+
+    _open_test_surface(&task, &edit, &events);
+    gui_surface_set_screen(task.core, &screen);
+
+    uint8_t request[256];
+    uint32_t size = 0;
+    _put_word(request, &size, 0);
+    _put_word(request, &size, OGD_APPEND);
+    _put_ogd_tree(request, &size, 1);
+    _put_layout_node(
+        request,
+        &size,
+        (ogd_node_t){
+            .type = OGD_NODE_VIEWPORT,
+            .id = 10,
+            .width = {OGD_SEMANTIC_SIZE_FIXED, 16},
+            .height = {OGD_SEMANTIC_SIZE_FIXED, 16}});
+    assert(_edit_document(&task, edit, GUI_SURFACE_OP_ATTACH, request, size) == CORE_OK);
+    gfx_rect_t vp = {4, 4, 16, 16};
+    gui_surface_present(task.core, 0, vp, GUI_SURFACE_VISIBLE);
+    gui_surface_sync_viewports(task.core, 0, vp, NULL, 0, true);
+
+    uint8_t img_req[64];
+    uint32_t img_size = 0, out_size;
+    void *out;
+    _put_word(img_req, &img_size, GUI_IMAGE_FORMAT_NATIVE);
+    _put_word(img_req, &img_size, 2);
+    _put_word(img_req, &img_size, 1);
+    _put_word(img_req, &img_size, 0xff010203u);
+    _put_word(img_req, &img_size, 0xff040506u);
+    assert(
+        _control_handle(&task, edit, GUI_SURFACE_OP_CREATE_IMAGE, img_req, img_size, 4, &out, &out_size)
+        == CORE_OK);
+    assert(out_size == 4);
+    uint32_t native_id = ogd_word(out);
+    assert(native_id != 0);
+
+    img_size = 0;
+    _put_word(img_req, &img_size, GUI_IMAGE_FORMAT_MASK);
+    _put_word(img_req, &img_size, 2);
+    _put_word(img_req, &img_size, 1);
+    img_req[img_size++] = 0x80u;
+    assert(
+        _control_handle(&task, edit, GUI_SURFACE_OP_CREATE_IMAGE, img_req, img_size, 4, &out, &out_size)
+        == CORE_OK);
+    uint32_t mask_id = ogd_word(out);
+    assert(mask_id != 0 && mask_id != native_id);
+
+    uint8_t draw[128];
+    size = 0;
+    _put_word(draw, &size, 10);
+    _put_word(draw, &size, GUI_DRAW_CMD_IMAGE);
+    _put_word(draw, &size, native_id);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, GUI_DRAW_CMD_IMAGE);
+    _put_word(draw, &size, mask_id);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 2);
+    _put_word(draw, &size, 1);
+    _put_word(draw, &size, 0xffabcdefu);
+    assert(_edit_document(&task, edit, GUI_SURFACE_OP_DRAW, draw, size) == CORE_OK);
+
+    uint32_t p0, p1;
+    memcpy(&p0, fb_bytes + (4u * 32u + 4u) * 4u, 4);
+    memcpy(&p1, fb_bytes + (4u * 32u + 5u) * 4u, 4);
+    assert(p0 == 0xffabcdefu);
+    assert(p1 == 0xff040506u);
+
+    gui_surface_display_changed(task.core, &display);
+    size = 0;
+    _put_word(draw, &size, 10);
+    _put_word(draw, &size, GUI_DRAW_CMD_IMAGE);
+    _put_word(draw, &size, native_id);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    assert(_edit_document(&task, edit, GUI_SURFACE_OP_DRAW, draw, size) == CORE_ERROR_NOT_FOUND);
+
+    size = 0;
+    _put_word(draw, &size, 10);
+    _put_word(draw, &size, GUI_DRAW_CMD_IMAGE);
+    _put_word(draw, &size, mask_id);
+    _put_word(draw, &size, 1);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0);
+    _put_word(draw, &size, 0xff778899u);
+    assert(_edit_document(&task, edit, GUI_SURFACE_OP_DRAW, draw, size) == CORE_OK);
+    memcpy(&p1, fb_bytes + (4u * 32u + 5u) * 4u, 4);
+    assert(p1 == 0xff778899u);
+
+    assert(
+        _edit_document(&task, edit, GUI_SURFACE_OP_DESTROY_IMAGE, &mask_id, sizeof(mask_id))
+        == CORE_OK);
+    assert(
+        _edit_document(&task, edit, GUI_SURFACE_OP_DESTROY_IMAGE, &mask_id, sizeof(mask_id))
+        == CORE_ERROR_NOT_FOUND);
+
     _destroy(&task);
 }

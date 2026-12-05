@@ -30,7 +30,7 @@ static uint32_t _encode_truecolor(const display_truecolor_t *format, uint32_t ar
     return value;
 }
 
-static void _write_native(gfx_framebuffer_t *fb, int x, int y, gfx_color_t color)
+static void _write_encoded(gfx_framebuffer_t *fb, int x, int y, uint32_t encoded)
 {
     const display_settings_t *display;
     uint8_t *buffer;
@@ -51,17 +51,16 @@ static void _write_native(gfx_framebuffer_t *fb, int x, int y, gfx_color_t color
     switch (display->mode) {
     case DISPLAY_MODE_TRUECOLOR:
         pixel_bytes = ((size_t) display->bpp + 7u) / 8u;
-        value = _encode_truecolor(&display->format.truecolor, color);
         offset = (size_t) y * display->pitch + (size_t) x * pixel_bytes;
         for (byte = 0; byte < pixel_bytes; ++byte)
-            buffer[offset + byte] = (uint8_t) (value >> (byte * 8u));
+            buffer[offset + byte] = (uint8_t) (encoded >> (byte * 8u));
         return;
     case DISPLAY_MODE_INDEXED:
         per_byte = 8u / display->bpp;
         offset = (size_t) y * display->pitch + (size_t) x / per_byte;
         shift = (per_byte - 1u - (uint32_t) x % per_byte) * display->bpp;
-        value = color < display->format.indexed.max_colors
-                    ? color
+        value = encoded < display->format.indexed.max_colors
+                    ? encoded
                     : display->format.indexed.max_colors - 1u;
         break;
     case DISPLAY_MODE_MONOCHROME: {
@@ -72,7 +71,7 @@ static void _write_native(gfx_framebuffer_t *fb, int x, int y, gfx_color_t color
         offset = (size_t) (y / (int) monochrome->tile_h) * display->pitch
                  + (size_t) (x / (int) monochrome->tile_w);
         shift = index * display->bpp;
-        value = color < monochrome->shades ? color : monochrome->shades - 1u;
+        value = encoded < monochrome->shades ? encoded : monochrome->shades - 1u;
         break;
     }
     default:
@@ -81,6 +80,17 @@ static void _write_native(gfx_framebuffer_t *fb, int x, int y, gfx_color_t color
 
     mask = ((1u << display->bpp) - 1u) << shift;
     buffer[offset] = (uint8_t) ((buffer[offset] & ~mask) | ((value << shift) & mask));
+}
+
+static uint32_t _encode_color(const gfx_framebuffer_t *fb, gfx_color_t color)
+{
+    if (color == GFX_PRIMARY_COLOR)
+        color = fb->primary_color;
+    else if (color == GFX_SECONDARY_COLOR)
+        color = fb->secondary_color;
+    if (fb->display.mode == DISPLAY_MODE_TRUECOLOR)
+        return _encode_truecolor(&fb->display.format.truecolor, color);
+    return color;
 }
 
 bool gfx_framebuffer_init(
@@ -122,27 +132,23 @@ void gfx_framebuffer_set_scale(gfx_framebuffer_t *fb, uint32_t scale)
     fb->ui_height = 1 + (int) ((fb->display.height - 1u) / scale);
 }
 
-static gfx_color_t _resolve_color(const gfx_framebuffer_t *fb, gfx_color_t color)
-{
-    if (color == GFX_PRIMARY_COLOR)
-        return fb->primary_color;
-    if (color == GFX_SECONDARY_COLOR)
-        return fb->secondary_color;
-    return color;
-}
-
-void gfx_draw_pixel(gfx_framebuffer_t *fb, int x, int y, gfx_color_t color)
+static void _draw_pixel_encoded(gfx_framebuffer_t *fb, int x, int y, uint32_t encoded)
 {
     int px, py, scale;
-    gfx_color_t resolved;
 
     if (fb == NULL)
         return;
     scale = (int) fb->display.scale;
-    resolved = _resolve_color(fb, color);
     for (py = 0; py < scale; ++py)
         for (px = 0; px < scale; ++px)
-            _write_native(fb, x * scale + px, y * scale + py, resolved);
+            _write_encoded(fb, x * scale + px, y * scale + py, encoded);
+}
+
+void gfx_draw_pixel(gfx_framebuffer_t *fb, int x, int y, gfx_color_t color)
+{
+    if (fb == NULL)
+        return;
+    _draw_pixel_encoded(fb, x, y, _encode_color(fb, color));
 }
 
 void gfx_set_clip(gfx_framebuffer_t *fb, int x, int y, int w, int h)
@@ -163,7 +169,8 @@ void gfx_clear_clip(gfx_framebuffer_t *fb)
     fb->clip.height = 0;
 }
 
-void gfx_draw_line(gfx_framebuffer_t *fb, int x0, int y0, int x1, int y1, gfx_color_t color)
+static void _draw_line_encoded(
+    gfx_framebuffer_t *fb, int x0, int y0, int x1, int y1, uint32_t encoded)
 {
     int dx = x1 > x0 ? x1 - x0 : x0 - x1;
     int sx = x0 < x1 ? 1 : -1;
@@ -173,7 +180,7 @@ void gfx_draw_line(gfx_framebuffer_t *fb, int x0, int y0, int x1, int y1, gfx_co
     int error2;
 
     for (;;) {
-        gfx_draw_pixel(fb, x0, y0, color);
+        _draw_pixel_encoded(fb, x0, y0, encoded);
         if (x0 == x1 && y0 == y1)
             break;
         error2 = 2 * error;
@@ -188,6 +195,20 @@ void gfx_draw_line(gfx_framebuffer_t *fb, int x0, int y0, int x1, int y1, gfx_co
     }
 }
 
+void gfx_draw_line(gfx_framebuffer_t *fb, int x0, int y0, int x1, int y1, gfx_color_t color)
+{
+    if (fb == NULL)
+        return;
+    _draw_line_encoded(fb, x0, y0, x1, y1, _encode_color(fb, color));
+}
+
+void gfx_draw_line_native(gfx_framebuffer_t *fb, int x0, int y0, int x1, int y1, gfx_color_t color)
+{
+    if (fb == NULL)
+        return;
+    _draw_line_encoded(fb, x0, y0, x1, y1, color);
+}
+
 static unsigned char _font_character(unsigned char character)
 {
     return character < GFX_FONT_FIRST || character > GFX_FONT_LAST ? '?' : character;
@@ -198,22 +219,49 @@ int gfx_glyph_advance(unsigned char character)
     return gfx_font_advance[_font_character(character) - GFX_FONT_FIRST];
 }
 
-int gfx_draw_glyph(gfx_framebuffer_t *fb, int x, int y, unsigned char character, gfx_color_t color)
+static int _draw_glyph_encoded(
+    gfx_framebuffer_t *fb, int x, int y, unsigned char character, uint32_t encoded)
 {
     int column, row;
     unsigned char index = _font_character(character) - GFX_FONT_FIRST;
     for (row = 0; row < GFX_TEXT_HEIGHT; ++row)
         for (column = 0; column < GFX_FONT_WIDTH; ++column)
             if ((gfx_font[index][GFX_TEXT_HEIGHT - row - 1] & (0x80u >> column)) != 0)
-                gfx_draw_pixel(fb, x + column, y + row, color);
+                _draw_pixel_encoded(fb, x + column, y + row, encoded);
     return gfx_font_advance[index];
+}
+
+int gfx_draw_glyph(gfx_framebuffer_t *fb, int x, int y, unsigned char character, gfx_color_t color)
+{
+    if (fb == NULL)
+        return 0;
+    return _draw_glyph_encoded(fb, x, y, character, _encode_color(fb, color));
 }
 
 void gfx_draw_text(gfx_framebuffer_t *fb, int x, int y, const char *text, gfx_color_t color)
 {
-    if (text != NULL)
-        while (*text != '\0')
-            x += gfx_draw_glyph(fb, x, y, (unsigned char) *text++, color);
+    if (fb == NULL || text == NULL)
+        return;
+    uint32_t encoded = _encode_color(fb, color);
+    while (*text != '\0')
+        x += _draw_glyph_encoded(fb, x, y, (unsigned char) *text++, encoded);
+}
+
+void gfx_draw_text_native(
+    gfx_framebuffer_t *fb, int x, int y, const uint8_t *text, size_t size, gfx_color_t color)
+{
+    size_t at = 0;
+    if (fb == NULL || text == NULL)
+        return;
+    while (at < size) {
+        unsigned char ch = text[at++];
+        if (ch >= 0x80u) {
+            while (at < size && (text[at] & 0xc0u) == 0x80u)
+                ++at;
+            ch = '?';
+        }
+        x += _draw_glyph_encoded(fb, x, y, ch, color);
+    }
 }
 
 int gfx_text_width(const char *text)
@@ -234,11 +282,9 @@ static int _clip_coordinate(int64_t coordinate, int limit)
     return coordinate < 0 ? 0 : coordinate > limit ? limit : (int) coordinate;
 }
 
-static void _fill_area(gfx_framebuffer_t *fb, int64_t x, int64_t y, int w, int h, gfx_color_t color)
+static void _fill_encoded(gfx_framebuffer_t *fb, int64_t x, int64_t y, int w, int h, uint32_t encoded)
 {
     int start_x, start_y, end_x, end_y, px, py, scale;
-    uint32_t pixel_color;
-    gfx_color_t resolved;
     uint8_t *first_row, *pixel;
     size_t byte, pixel_bytes, row_size;
 
@@ -265,17 +311,14 @@ static void _fill_area(gfx_framebuffer_t *fb, int64_t x, int64_t y, int w, int h
     if (start_x >= end_x || start_y >= end_y)
         return;
 
-    resolved = _resolve_color(fb, color);
-
     if (fb->display.mode != DISPLAY_MODE_TRUECOLOR) {
         for (py = start_y; py < end_y; ++py)
             for (px = start_x; px < end_x; ++px)
-                _write_native(fb, px, py, resolved);
+                _write_encoded(fb, px, py, encoded);
         return;
     }
 
     pixel_bytes = ((size_t) fb->display.bpp + 7u) / 8u;
-    pixel_color = _encode_truecolor(&fb->display.format.truecolor, resolved);
     row_size = (size_t) (end_x - start_x) * pixel_bytes;
     first_row = fb->framebuffer + (size_t) start_y * fb->display.pitch
                 + (size_t) start_x * pixel_bytes;
@@ -283,7 +326,7 @@ static void _fill_area(gfx_framebuffer_t *fb, int64_t x, int64_t y, int w, int h
     pixel = first_row;
     for (px = start_x; px < end_x; ++px) {
         for (byte = 0; byte < pixel_bytes; ++byte)
-            pixel[byte] = (uint8_t) (pixel_color >> (byte * 8u));
+            pixel[byte] = (uint8_t) (encoded >> (byte * 8u));
         pixel += pixel_bytes;
     }
     for (py = start_y + 1; py < end_y; ++py)
@@ -295,11 +338,18 @@ static void _fill_area(gfx_framebuffer_t *fb, int64_t x, int64_t y, int w, int h
 
 void gfx_fill_area(gfx_framebuffer_t *fb, int x, int y, int w, int h, gfx_color_t color)
 {
-    _fill_area(fb, x, y, w, h, color);
+    if (fb == NULL)
+        return;
+    _fill_encoded(fb, x, y, w, h, _encode_color(fb, color));
 }
 
-void gfx_draw_rect(
-    gfx_framebuffer_t *fb, int x, int y, int w, int h, gfx_color_t color, int thickness)
+void gfx_fill_area_native(gfx_framebuffer_t *fb, int x, int y, int w, int h, gfx_color_t color)
+{
+    _fill_encoded(fb, x, y, w, h, color);
+}
+
+static void _draw_rect_encoded(
+    gfx_framebuffer_t *fb, int x, int y, int w, int h, uint32_t encoded, int thickness)
 {
     if (fb == NULL || fb->framebuffer == NULL || w <= 0 || h <= 0 || thickness <= 0)
         return;
@@ -308,11 +358,209 @@ void gfx_draw_rect(
         thickness = w;
     if (thickness > h)
         thickness = h;
-    _fill_area(fb, x, y, w, thickness, color);
-    _fill_area(fb, x, (int64_t) y + h - thickness, w, thickness, color);
+    _fill_encoded(fb, x, y, w, thickness, encoded);
+    _fill_encoded(fb, x, (int64_t) y + h - thickness, w, thickness, encoded);
     if (thickness < h - thickness) {
         int height = h - thickness * 2;
-        _fill_area(fb, x, (int64_t) y + thickness, thickness, height, color);
-        _fill_area(fb, (int64_t) x + w - thickness, (int64_t) y + thickness, thickness, height, color);
+        _fill_encoded(fb, x, (int64_t) y + thickness, thickness, height, encoded);
+        _fill_encoded(
+            fb, (int64_t) x + w - thickness, (int64_t) y + thickness, thickness, height, encoded);
     }
+}
+
+void gfx_draw_rect(
+    gfx_framebuffer_t *fb, int x, int y, int w, int h, gfx_color_t color, int thickness)
+{
+    if (fb == NULL)
+        return;
+    _draw_rect_encoded(fb, x, y, w, h, _encode_color(fb, color), thickness);
+}
+
+void gfx_draw_rect_native(
+    gfx_framebuffer_t *fb, int x, int y, int w, int h, gfx_color_t color, int thickness)
+{
+    _draw_rect_encoded(fb, x, y, w, h, color, thickness);
+}
+
+static bool _clip_ui_rect(
+    const gfx_framebuffer_t *fb,
+    int dst_x,
+    int dst_y,
+    int w,
+    int h,
+    int *start_x,
+    int *start_y,
+    int *end_x,
+    int *end_y)
+{
+    int sx = dst_x < 0 ? -dst_x : 0;
+    int sy = dst_y < 0 ? -dst_y : 0;
+    int ex = dst_x + w > fb->ui_width ? fb->ui_width - dst_x : w;
+    int ey = dst_y + h > fb->ui_height ? fb->ui_height - dst_y : h;
+    if (fb->clip.width > 0) {
+        int scale = (int) fb->display.scale;
+        int cx0 = fb->clip.x / scale;
+        int cy0 = fb->clip.y / scale;
+        int cx1 = (fb->clip.x + fb->clip.width + scale - 1) / scale;
+        int cy1 = (fb->clip.y + fb->clip.height + scale - 1) / scale;
+        if (dst_x + sx < cx0)
+            sx = cx0 - dst_x;
+        if (dst_y + sy < cy0)
+            sy = cy0 - dst_y;
+        if (dst_x + ex > cx1)
+            ex = cx1 - dst_x;
+        if (dst_y + ey > cy1)
+            ey = cy1 - dst_y;
+    }
+    *start_x = sx;
+    *start_y = sy;
+    *end_x = ex;
+    *end_y = ey;
+    return sx < ex && sy < ey;
+}
+
+void gfx_draw_bitmap_native(
+    gfx_framebuffer_t *fb,
+    int dst_x,
+    int dst_y,
+    int src_x,
+    int src_y,
+    int w,
+    int h,
+    int src_w,
+    const uint8_t *bitmap,
+    gfx_color_t color)
+{
+    int start_x, start_y, end_x, end_y;
+    if (fb == NULL || fb->framebuffer == NULL || bitmap == NULL || w <= 0 || h <= 0 || src_w <= 0)
+        return;
+    if (!_clip_ui_rect(fb, dst_x, dst_y, w, h, &start_x, &start_y, &end_x, &end_y))
+        return;
+    size_t row_bytes = ((size_t) src_w + 7u) / 8u;
+    for (int iy = start_y; iy < end_y; ++iy) {
+        const uint8_t *row = bitmap + (size_t) (src_y + iy) * row_bytes;
+        for (int ix = start_x; ix < end_x; ++ix) {
+            int bx = src_x + ix;
+            if ((row[(size_t) bx >> 3u] & (0x80u >> (bx & 7))) != 0)
+                _draw_pixel_encoded(fb, dst_x + ix, dst_y + iy, color);
+        }
+    }
+}
+
+void gfx_blit_native(
+    gfx_framebuffer_t *fb,
+    int dst_x,
+    int dst_y,
+    int src_x,
+    int src_y,
+    int w,
+    int h,
+    int src_w,
+    const uint8_t *pixels)
+{
+    int start_x, start_y, end_x, end_y;
+    if (fb == NULL || fb->framebuffer == NULL || pixels == NULL || w <= 0 || h <= 0 || src_w <= 0)
+        return;
+    if (!_clip_ui_rect(fb, dst_x, dst_y, w, h, &start_x, &start_y, &end_x, &end_y))
+        return;
+
+    if (fb->display.mode == DISPLAY_MODE_TRUECOLOR) {
+        size_t pixel_bytes = ((size_t) fb->display.bpp + 7u) / 8u;
+        size_t src_stride = (size_t) src_w * pixel_bytes;
+        if (fb->display.scale == 1) {
+            size_t copy_bytes = (size_t) (end_x - start_x) * pixel_bytes;
+            for (int iy = start_y; iy < end_y; ++iy)
+                memcpy(
+                    fb->framebuffer + (size_t) (dst_y + iy) * fb->display.pitch
+                        + (size_t) (dst_x + start_x) * pixel_bytes,
+                    pixels + (size_t) (src_y + iy) * src_stride
+                        + (size_t) (src_x + start_x) * pixel_bytes,
+                    copy_bytes);
+            return;
+        }
+        for (int iy = start_y; iy < end_y; ++iy) {
+            const uint8_t *row = pixels + (size_t) (src_y + iy) * src_stride;
+            for (int ix = start_x; ix < end_x; ++ix) {
+                const uint8_t *src = row + (size_t) (src_x + ix) * pixel_bytes;
+                uint32_t value = 0;
+                for (size_t byte = 0; byte < pixel_bytes; ++byte)
+                    value |= (uint32_t) src[byte] << (byte * 8u);
+                _draw_pixel_encoded(fb, dst_x + ix, dst_y + iy, value);
+            }
+        }
+    } else if (fb->display.mode == DISPLAY_MODE_INDEXED || fb->display.mode == DISPLAY_MODE_MONOCHROME) {
+        uint32_t per_byte = 8u / fb->display.bpp;
+        uint32_t mask = (1u << fb->display.bpp) - 1u;
+        size_t src_stride = ((size_t) src_w * fb->display.bpp + 7u) / 8u;
+        bool msb = fb->display.mode == DISPLAY_MODE_INDEXED;
+        for (int iy = start_y; iy < end_y; ++iy) {
+            const uint8_t *row = pixels + (size_t) (src_y + iy) * src_stride;
+            for (int ix = start_x; ix < end_x; ++ix) {
+                uint32_t sx = (uint32_t) (src_x + ix);
+                uint32_t shift = (msb ? per_byte - 1u - sx % per_byte : sx % per_byte)
+                                 * fb->display.bpp;
+                _draw_pixel_encoded(fb, dst_x + ix, dst_y + iy, (row[sx / per_byte] >> shift) & mask);
+            }
+        }
+    }
+}
+
+static uint32_t _read_encoded(const gfx_framebuffer_t *fb, int x, int y)
+{
+    const display_settings_t *display = &fb->display;
+    const uint8_t *buffer = fb->framebuffer;
+    if (display->mode == DISPLAY_MODE_INDEXED) {
+        uint32_t per_byte = 8u / display->bpp;
+        size_t offset = (size_t) y * display->pitch + (size_t) x / per_byte;
+        uint32_t shift = (per_byte - 1u - (uint32_t) x % per_byte) * display->bpp;
+        return (buffer[offset] >> shift) & ((1u << display->bpp) - 1u);
+    }
+    if (display->mode == DISPLAY_MODE_MONOCHROME) {
+        const display_monochrome_t *mono = &display->format.monochrome;
+        uint32_t index = (uint32_t) (y % (int) mono->tile_h) * mono->tile_w
+                         + (uint32_t) (x % (int) mono->tile_w);
+        size_t offset = (size_t) (y / (int) mono->tile_h) * display->pitch
+                        + (size_t) (x / (int) mono->tile_w);
+        return (buffer[offset] >> (index * display->bpp)) & ((1u << display->bpp) - 1u);
+    }
+    return 0;
+}
+
+void gfx_copy_rect(gfx_framebuffer_t *fb, int src_x, int src_y, int dst_x, int dst_y, int w, int h)
+{
+    if (fb == NULL || fb->framebuffer == NULL || w <= 0 || h <= 0)
+        return;
+    if (src_x < 0 || src_y < 0 || dst_x < 0 || dst_y < 0 || src_x + w > (int) fb->display.width
+        || src_y + h > (int) fb->display.height || dst_x + w > (int) fb->display.width
+        || dst_y + h > (int) fb->display.height)
+        return;
+    if (src_x == dst_x && src_y == dst_y)
+        return;
+
+    int y_start = dst_y > src_y ? h - 1 : 0;
+    int y_end = dst_y > src_y ? -1 : h;
+    int y_step = dst_y > src_y ? -1 : 1;
+
+    if (fb->display.mode == DISPLAY_MODE_TRUECOLOR) {
+        size_t pixel_bytes = ((size_t) fb->display.bpp + 7u) / 8u;
+        size_t row_bytes = (size_t) w * pixel_bytes;
+        for (int iy = y_start; iy != y_end; iy += y_step)
+            memmove(
+                fb->framebuffer + (size_t) (dst_y + iy) * fb->display.pitch
+                    + (size_t) dst_x * pixel_bytes,
+                fb->framebuffer + (size_t) (src_y + iy) * fb->display.pitch
+                    + (size_t) src_x * pixel_bytes,
+                row_bytes);
+        return;
+    }
+
+    int x_start = (dst_y == src_y && dst_x > src_x) ? w - 1 : 0;
+    int x_end = (dst_y == src_y && dst_x > src_x) ? -1 : w;
+    int x_step = (dst_y == src_y && dst_x > src_x) ? -1 : 1;
+    gfx_rect_t saved = fb->clip;
+    fb->clip = (gfx_rect_t){0, 0, 0, 0};
+    for (int iy = y_start; iy != y_end; iy += y_step)
+        for (int ix = x_start; ix != x_end; ix += x_step)
+            _write_encoded(fb, dst_x + ix, dst_y + iy, _read_encoded(fb, src_x + ix, src_y + iy));
+    fb->clip = saved;
 }

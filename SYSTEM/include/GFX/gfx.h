@@ -50,4 +50,33 @@ int gfx_text_width(const char *text);
 int gfx_glyph_advance(unsigned char character);
 int gfx_draw_glyph(gfx_framebuffer_t *fb, int x, int y, unsigned char character, gfx_color_t color);
 
+void gfx_fill_area_native(gfx_framebuffer_t *fb, int x, int y, int w, int h, gfx_color_t color);
+void gfx_draw_rect_native(
+    gfx_framebuffer_t *fb, int x, int y, int w, int h, gfx_color_t color, int thick);
+void gfx_draw_line_native(gfx_framebuffer_t *fb, int x0, int y0, int x1, int y1, gfx_color_t color);
+void gfx_draw_text_native(
+    gfx_framebuffer_t *fb, int x, int y, const uint8_t *text, size_t size, gfx_color_t color);
+void gfx_draw_bitmap_native(
+    gfx_framebuffer_t *fb,
+    int dst_x,
+    int dst_y,
+    int src_x,
+    int src_y,
+    int w,
+    int h,
+    int src_w,
+    const uint8_t *bitmap,
+    gfx_color_t color);
+void gfx_blit_native(
+    gfx_framebuffer_t *fb,
+    int dst_x,
+    int dst_y,
+    int src_x,
+    int src_y,
+    int w,
+    int h,
+    int src_w,
+    const uint8_t *pixels);
+void gfx_copy_rect(gfx_framebuffer_t *fb, int src_x, int src_y, int dst_x, int dst_y, int w, int h);
+
 #endif
