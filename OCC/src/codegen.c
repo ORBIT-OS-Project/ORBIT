@@ -359,6 +359,15 @@ static void _address(codegen_t *gen, node_t *node, int dst)
         _expr(gen, node->lhs, dst);
         _address(gen, node->rhs, dst);
         return;
+    case NODE_MEMBER:
+        _address(gen, node->lhs, dst);
+        if (node->member->offset != 0) {
+            int offset = dst + 1;
+            _reserve(gen, offset);
+            _imm(gen, (uint32_t) node->member->offset, offset);
+            _binary(gen, VM_OPCODE_ADD, dst, offset, dst);
+        }
+        return;
     default:
         error_tok(node->tok, "unsupported lvalue for ORBIT code generation");
     }
@@ -597,6 +606,24 @@ static void _call(codegen_t *gen, node_t *node, int dst)
 
 static void _expr(codegen_t *gen, node_t *node, int dst)
 {
+    if (node->kind == NODE_COMMA) {
+        _expr(gen, node->lhs, dst);
+        _expr(gen, node->rhs, dst);
+        return;
+    }
+    if (node->kind == NODE_ASSIGN && node->ty
+        && (node->ty->kind == TYPE_STRUCT || node->ty->kind == TYPE_UNION)) {
+        _address(gen, node->lhs, dst);
+        if (node->ty->size > 0) {
+            int src = dst + 1;
+            int size = dst + 2;
+            _reserve(gen, size);
+            _address(gen, node->rhs, src);
+            _imm(gen, (uint32_t) node->ty->size, size);
+            _binary(gen, VM_OPCODE_COPY, dst, src, size);
+        }
+        return;
+    }
     if (node->ty && !_is_scalar(node->ty) && node->ty->kind != TYPE_VOID
         && node->ty->kind != TYPE_ARRAY)
         error_tok(node->tok, "unsupported expression type for ORBIT code generation");
@@ -625,6 +652,7 @@ static void _expr(codegen_t *gen, node_t *node, int dst)
         _address(gen, node->lhs, dst);
         return;
     case NODE_DEREF:
+    case NODE_MEMBER:
         if (node->ty->kind == TYPE_ARRAY)
             _address(gen, node, dst);
         else
@@ -829,7 +857,7 @@ static void _discard_expression(codegen_t *gen, node_t *node, int tmp)
         _discard_expression(gen, node->lhs, tmp);
         return;
     }
-    if (node->kind == NODE_ASSIGN) {
+    if (node->kind == NODE_ASSIGN && _is_scalar(node->ty)) {
         int dst = node->lhs->kind == NODE_VAR ? _local_register(node->lhs) : -1;
         node_t *rhs = _register_source(node->rhs);
         if (dst >= 0) {
