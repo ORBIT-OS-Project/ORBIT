@@ -750,7 +750,9 @@ static core_status_t _draw_viewport(
 
     fb->clip = saved_clip;
     if (drew) {
-        node->viewport_clean = true;
+        node->clean_rect = node->visible_rects[0];
+        for (uint32_t i = 1; i < node->visible_count; ++i)
+            gui_rect_union(&node->clean_rect, &node->visible_rects[i]);
         if (store->compositor != NULL)
             core_rsrc_task_notify(store->compositor);
     }
@@ -1026,12 +1028,14 @@ static void _expose_all_viewports(
 {
     if (node == NULL)
         return;
-    if (node->header.type == OGD_NODE_VIEWPORT && node->viewport_valid && node->visible_count > 0)
+    if (node->header.type == OGD_NODE_VIEWPORT && node->viewport_valid && node->visible_count > 0) {
+        node->clean_rect = (gfx_rect_t){0};
         _emit_expose(
             surface,
             display,
             node,
             (gfx_rect_t){0, 0, node->viewport_rect.width, node->viewport_rect.height});
+    }
     for (_ogd_node_t *child = node->first_child; child != NULL; child = child->next_sibling)
         _expose_all_viewports(surface, display, child);
 }
@@ -1078,7 +1082,7 @@ static void _clear_viewports(_ogd_node_t *node)
         return;
     node->visible_count = 0;
     node->viewport_valid = false;
-    node->viewport_clean = false;
+    node->clean_rect = (gfx_rect_t){0};
     for (_ogd_node_t *child = node->first_child; child != NULL; child = child->next_sibling)
         _clear_viewports(child);
 }
@@ -1151,7 +1155,7 @@ void gui_surface_sync_viewports(
             if (hidden || boxes[i].inner.width <= 0 || boxes[i].inner.height <= 0) {
                 node->visible_count = 0;
                 node->viewport_valid = false;
-                node->viewport_clean = false;
+                node->clean_rect = (gfx_rect_t){0};
                 continue;
             }
             gfx_rect_t content = boxes[i].inner;
@@ -1168,31 +1172,33 @@ void gui_surface_sync_viewports(
                   || (new_count != 0
                       && memcmp(node->visible_rects, new_rects, new_count * sizeof(*new_rects))
                              != 0);
-            bool preserved = false;
-            if (changed && node->viewport_valid && node->viewport_clean
-                && content.width == node->viewport_rect.width
-                && content.height == node->viewport_rect.height && node->visible_count == 1
-                && new_count == 1) {
-                int dx = (content.x - node->viewport_rect.x) * (int) display->scale;
-                int dy = (content.y - node->viewport_rect.y) * (int) display->scale;
-                gfx_rect_t src
-                    = {new_rects[0].x - dx,
-                       new_rects[0].y - dy,
-                       new_rects[0].width,
-                       new_rects[0].height};
-                gfx_rect_t old_r = node->visible_rects[0];
-                if (src.x >= old_r.x && src.y >= old_r.y
-                    && src.x + src.width <= old_r.x + old_r.width
-                    && src.y + src.height <= old_r.y + old_r.height) {
-                    gfx_copy_rect(
-                        store->screen,
-                        src.x,
-                        src.y,
-                        new_rects[0].x,
-                        new_rects[0].y,
-                        new_rects[0].width,
-                        new_rects[0].height);
-                    preserved = true;
+            bool full_keep = false;
+            gfx_rect_t new_clean = node->clean_rect;
+            if (changed) {
+                new_clean = (gfx_rect_t){0};
+                if (node->viewport_valid && node->clean_rect.width > 0
+                    && node->clean_rect.height > 0 && node->visible_count == 1 && new_count == 1) {
+                    gfx_rect_t old_clean
+                        = gui_rect_intersect(node->visible_rects[0], node->clean_rect);
+                    int dx = (content.x - node->viewport_rect.x) * (int) display->scale;
+                    int dy = (content.y - node->viewport_rect.y) * (int) display->scale;
+                    gfx_rect_t shifted
+                        = {old_clean.x + dx, old_clean.y + dy, old_clean.width, old_clean.height};
+                    gfx_rect_t keep = gui_rect_intersect(new_rects[0], shifted);
+                    if (keep.width > 0 && keep.height > 0) {
+                        gfx_copy_rect(
+                            store->screen,
+                            keep.x - dx,
+                            keep.y - dy,
+                            keep.x,
+                            keep.y,
+                            keep.width,
+                            keep.height);
+                        new_clean = keep;
+                        full_keep = content.width == node->viewport_rect.width
+                                    && content.height == node->viewport_rect.height
+                                    && memcmp(&keep, &new_rects[0], sizeof(keep)) == 0;
+                    }
                 }
             }
             node->viewport_rect = content;
@@ -1200,12 +1206,10 @@ void gui_surface_sync_viewports(
             if (new_count != 0)
                 memcpy(node->visible_rects, new_rects, new_count * sizeof(*new_rects));
             node->viewport_valid = true;
-            if (changed && !preserved) {
-                node->viewport_clean = false;
-                if (new_count > 0)
-                    _emit_expose(
-                        surface, display, node, (gfx_rect_t){0, 0, content.width, content.height});
-            }
+            node->clean_rect = new_clean;
+            if (changed && !full_keep && new_count > 0)
+                _emit_expose(
+                    surface, display, node, (gfx_rect_t){0, 0, content.width, content.height});
         }
     }
     mem_arena_temp_end(temp);
@@ -1270,9 +1274,13 @@ static size_t _collect_clean_node(
 {
     if (node == NULL)
         return count;
-    if (node->header.type == OGD_NODE_VIEWPORT && node->viewport_valid && node->viewport_clean) {
-        for (uint32_t i = 0; i < node->visible_count && count < capacity; ++i)
-            out_rects[count++] = node->visible_rects[i];
+    if (node->header.type == OGD_NODE_VIEWPORT && node->viewport_valid && node->clean_rect.width > 0
+        && node->clean_rect.height > 0) {
+        for (uint32_t i = 0; i < node->visible_count && count < capacity; ++i) {
+            gfx_rect_t part = gui_rect_intersect(node->visible_rects[i], node->clean_rect);
+            if (part.width > 0 && part.height > 0)
+                out_rects[count++] = part;
+        }
     }
     for (const _ogd_node_t *child = node->first_child; child != NULL; child = child->next_sibling)
         count = _collect_clean_node(child, out_rects, count, capacity);

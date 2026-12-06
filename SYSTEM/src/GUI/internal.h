@@ -44,9 +44,9 @@ typedef struct _ogd_node
     int scroll[2];
     gfx_rect_t viewport_rect;
     gfx_rect_t visible_rects[GUI_VIEWPORT_MAX_CLIPS];
+    gfx_rect_t clean_rect;
     uint32_t visible_count;
     bool viewport_valid;
-    bool viewport_clean;
     struct _ogd_node *parent, *first_child, *next_sibling;
 } _ogd_node_t;
 
