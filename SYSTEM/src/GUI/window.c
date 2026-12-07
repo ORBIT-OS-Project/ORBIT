@@ -550,8 +550,27 @@ bool gui_window_sync_surfaces(_desktop_t *desktop)
     }
     for (i = 0; i < count && ok; i++)
         if (!views[i].shown) {
+            bool attached = false;
             _end_window_action(desktop);
-            ok = _open_window(desktop, &views[i]);
+            if (views[i].parent_surface != UINT32_MAX) {
+                for (index = desktop->window_count - 1; index >= 0 && !attached; --index) {
+                    _gui_window_t *window = desktop->windows + index;
+                    if (window->tab_count >= WINDOW_MAX_TABS)
+                        continue;
+                    for (int tab = 0; tab < window->tab_count; ++tab) {
+                        if (window->tabs[tab].number == views[i].parent_surface) {
+                            _set_tab(&window->tabs[window->tab_count], &views[i]);
+                            window->active_tab = window->tab_count++;
+                            window->minimized = 0;
+                            gui_window_activate(desktop, index);
+                            attached = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!attached)
+                ok = _open_window(desktop, &views[i]);
         }
     return ok;
 }

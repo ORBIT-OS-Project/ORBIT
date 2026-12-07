@@ -838,3 +838,72 @@ TEST("Surface images support native and 1-bit mask drawing and format invalidati
 
     _destroy(&task);
 }
+
+TEST("VIEWPORT emits POINTER events with double-click")
+{
+    vm_task_t task;
+    core_rsrc_handle_t edit, events;
+    uint8_t request[512];
+    uint32_t size = 0, out_size = 0;
+    void *out = NULL;
+    gfx_rect_t viewport = {0, 0, 220, 120};
+    const ogd_event_t *list;
+
+    _open_test_surface(&task, &edit, &events);
+    _put_word(request, &size, OGD_ANONYMOUS);
+    _put_word(request, &size, OGD_APPEND);
+    _put_ogd_tree(request, &size, 1);
+    ogd_node_t vp_node = {
+        .type = OGD_NODE_VIEWPORT,
+        .id = 3,
+        .width = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100},
+        .height = {OGD_SEMANTIC_SIZE_PERCENTAGE, 100},
+    };
+    memcpy(request + size, &vp_node, sizeof(vp_node));
+    size += sizeof(vp_node);
+    assert(_edit_document(&task, edit, GUI_SURFACE_OP_ATTACH, request, size) == CORE_OK);
+
+    gui_surface_pointer(task.core, 0, viewport, 10, 20, OGD_POINTER_PRESS, 0);
+    gui_surface_pointer(task.core, 0, viewport, 15, 25, OGD_POINTER_MOVE, 0);
+    gui_surface_pointer(task.core, 0, viewport, 20, 30, OGD_POINTER_MOVE, 0);
+    gui_surface_pointer(task.core, 0, viewport, 20, 30, OGD_POINTER_RELEASE, 0);
+    assert(
+        _control_handle(&task, events, GUI_SURFACE_OP_READ_EVENTS, NULL, 0, UINT32_MAX, &out, &out_size)
+        == CORE_OK);
+    list = out;
+    assert(out_size == 3u * sizeof(*list));
+    assert(list[0].type == OGD_EVENT_POINTER && list[0].id == 3);
+    assert(list[0].data.pointer.kind == OGD_POINTER_EVENT_PRESS && list[0].data.pointer.clicks == 1);
+    assert(list[0].data.pointer.x == 10 && list[0].data.pointer.y == 20);
+    assert(list[1].type == OGD_EVENT_POINTER && list[1].data.pointer.kind == OGD_POINTER_EVENT_MOVE);
+    assert(list[1].data.pointer.x == 20 && list[1].data.pointer.y == 30);
+    assert(
+        list[2].type == OGD_EVENT_POINTER && list[2].data.pointer.kind == OGD_POINTER_EVENT_RELEASE);
+
+    gui_surface_pointer(task.core, 0, viewport, 11, 21, OGD_POINTER_PRESS, 0);
+    gui_surface_pointer(task.core, 0, viewport, 11, 21, OGD_POINTER_RELEASE, 0);
+    assert(
+        _control_handle(&task, events, GUI_SURFACE_OP_READ_EVENTS, NULL, 0, UINT32_MAX, &out, &out_size)
+        == CORE_OK);
+    list = out;
+    assert(out_size == 2u * sizeof(*list));
+    assert(list[0].type == OGD_EVENT_POINTER && list[0].data.pointer.clicks == 2);
+
+    core_rsrc_handle_t root;
+    const gui_surface_info_t tab_info = {.flags = GUI_SURFACE_RESIZABLE | GUI_SURFACE_TAB};
+    void *path_out = NULL;
+    uint32_t path_size = 0;
+    assert(_open_path(&task, "surface://", GUI_SURFACE_RIGHT_CREATE, &root) == CORE_OK);
+    assert(
+        _control_handle(
+            &task, root, GUI_SURFACE_OP_CREATE, &tab_info, sizeof(tab_info), 32, &path_out, &path_size)
+        == CORE_OK);
+    uint64_t rev = 0;
+    _gui_surface_view_t *views = NULL;
+    size_t view_count = 0;
+    assert(gui_surface_snapshot(task.core, _scratch(), &rev, &views, &view_count));
+    assert(view_count == 2);
+    assert(views[1].number == 1 && views[1].parent_surface == 0);
+
+    _destroy(&task);
+}

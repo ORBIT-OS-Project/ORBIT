@@ -56,6 +56,9 @@ struct _ogd_document
     _ogd_node_t *root, *focus, *hover, *pressed, *key_pressed;
     uint32_t caret, anchor, activation_key;
     int pointer_x, pointer_y;
+    uint64_t last_click_ms;
+    uint32_t last_click_id, click_count;
+    int last_click_x, last_click_y;
 };
 
 typedef enum { OGD_X, OGD_Y } _ogd_axis_t;
@@ -92,6 +95,7 @@ enum {
 typedef struct
 {
     uint32_t number;
+    uint32_t parent_surface;
     uint64_t revision;
     gui_surface_info_t info;
     char title[32];

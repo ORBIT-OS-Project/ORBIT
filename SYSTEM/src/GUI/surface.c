@@ -34,7 +34,7 @@ typedef struct _gui_image
 
 typedef struct _surface
 {
-    uint32_t references, number;
+    uint32_t references, number, parent_surface;
     uint64_t revision, close_started;
     bool destroyed, presented;
     core_rsrc_job_t *reader;
@@ -250,6 +250,15 @@ static uint32_t _viewport_size(uint32_t requested, uint32_t maximum)
     return requested > maximum ? maximum : requested;
 }
 
+static uint32_t _creator_surface(_surface_store_t *store, vm_task_t *creator)
+{
+    for (_surface_t *surface = store->surfaces; surface != NULL; surface = surface->next)
+        if (!surface->destroyed
+            && (surface->creator == creator || *_find_holder(surface, creator) != NULL))
+            return surface->number;
+    return UINT32_MAX;
+}
+
 static core_status_t _create(
     _surface_store_t *store, vm_task_t *creator, gui_surface_info_t info, _surface_t **out_surface)
 {
@@ -265,11 +274,15 @@ static core_status_t _create(
     surface = mem_pool_alloc(&store->surface_pool);
     if (surface == NULL)
         return CORE_ERROR_NO_MEMORY;
+    uint32_t parent_surface = (info.flags & GUI_SURFACE_TAB) != 0 ? _creator_surface(store, creator)
+                                                                  : UINT32_MAX;
     info.width = _viewport_size(info.width, store->max_width);
     info.height = _viewport_size(info.height, store->max_height);
+    info.flags &= GUI_SURFACE_RESIZABLE;
     *surface = (_surface_t){
         .references = 1,
         .number = (uint32_t) store->next_number++,
+        .parent_surface = parent_surface,
         .revision = _touch(store),
         .info = info,
         .store = store,
@@ -357,6 +370,15 @@ static void _queue_event(_surface_t *surface, ogd_event_t event)
             }
         }
         overflow |= record->type == OGD_EVENT_OVERFLOW;
+    }
+    if (event.type == OGD_EVENT_POINTER && event.data.pointer.kind == OGD_POINTER_EVENT_MOVE
+        && queue->count > 0) {
+        ogd_event_t *last = queue->records + (queue->count - 1u);
+        if (last->type == OGD_EVENT_POINTER && last->id == event.id
+            && last->data.pointer.kind == OGD_POINTER_EVENT_MOVE) {
+            last->data = event.data;
+            return;
+        }
     }
     if (queue->count < OGD_EVENT_CAPACITY + overflow)
         queue->records[queue->count++] = event;
@@ -1459,6 +1481,7 @@ bool gui_surface_snapshot(
                 _gui_surface_view_t *view = &(*views)[--size];
                 *view = (_gui_surface_view_t){
                     .number = surface->number,
+                    .parent_surface = surface->parent_surface,
                     .revision = surface->revision,
                     .info = surface->info,
                 };

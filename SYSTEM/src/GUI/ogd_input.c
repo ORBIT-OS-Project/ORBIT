@@ -16,24 +16,32 @@ static const _ogd_box_t *_find_box(const _ogd_box_t *boxes, const _ogd_node_t *n
     return NULL;
 }
 
+static bool _inside_rect(gfx_rect_t rect, int x, int y)
+{
+    return x >= rect.x && y >= rect.y && (int64_t) x < (int64_t) rect.x + rect.width
+           && (int64_t) y < (int64_t) rect.y + rect.height;
+}
+
 static const _ogd_box_t *_hit(const _ogd_box_t *boxes, int x, int y)
 {
     const _ogd_box_t *hit = NULL;
     for (uint32_t i = 0; i < boxes[0].end;) {
         gfx_rect_t clip = boxes[i].clip;
-        if (x < clip.x || y < clip.y || (int64_t) x >= (int64_t) clip.x + clip.width
-            || (int64_t) y >= (int64_t) clip.y + clip.height) {
+        if (!_inside_rect(clip, x, y)) {
             i = boxes[i].end;
             continue;
         }
         uint32_t flags = boxes[i].node->header.flags;
+        uint32_t type = boxes[i].node->header.type;
         if ((flags & OGD_NODE_FLAG_DISABLED) != 0) {
             hit = &boxes[i];
             i = boxes[i].end;
             continue;
         }
-        if ((flags & OGD_NODE_FLAG_SCROLLABLE) != 0 || ogd_focusable(boxes[i].node))
+        if ((flags & OGD_NODE_FLAG_SCROLLABLE) != 0 || ogd_focusable(boxes[i].node)
+            || type == OGD_NODE_VIEWPORT) {
             hit = &boxes[i];
+        }
         ++i;
     }
     return hit;
@@ -54,6 +62,21 @@ static ogd_event_t _change_event(const _ogd_node_t *node)
         event.data.range.step = (int32_t) ogd_signed_word(node->payload + 12u);
     } else if (node->header.type == OGD_NODE_TEXT_INPUT)
         event.data.text_input.text_size = ogd_word(node->payload);
+    return event;
+}
+
+static ogd_event_t _pointer_event(
+    uint32_t id, int x, int y, uint32_t kind, uint32_t modifiers, uint32_t clicks)
+{
+    ogd_event_t event;
+    memset(&event, 0, sizeof(event));
+    event.type = OGD_EVENT_POINTER;
+    event.id = id;
+    event.data.pointer.x = x;
+    event.data.pointer.y = y;
+    event.data.pointer.kind = kind;
+    event.data.pointer.modifiers = modifiers;
+    event.data.pointer.clicks = clicks;
     return event;
 }
 
@@ -131,6 +154,10 @@ bool ogd_document_pointer(
     if (doc == NULL)
         return false;
     if (phase == OGD_POINTER_LEAVE) {
+        if (doc->hover != NULL && doc->hover->header.type == OGD_NODE_VIEWPORT
+            && doc->pressed == NULL)
+            *event
+                = _pointer_event(doc->hover->header.id, 0, 0, OGD_POINTER_EVENT_LEAVE, modifiers, 0u);
         bool changed = _shows_hover(doc->hover) || _shows_hover(doc->pressed);
         doc->hover = doc->pressed = NULL;
         return changed;
@@ -140,7 +167,7 @@ bool ogd_document_pointer(
     if (boxes == NULL) {
         mem_arena_temp_end(temp);
         if (phase == OGD_POINTER_RELEASE) {
-            bool changed = doc->pressed != NULL;
+            bool changed = doc->pressed != NULL && doc->pressed->header.type != OGD_NODE_VIEWPORT;
             doc->pressed = NULL;
             return changed;
         }
@@ -149,12 +176,32 @@ bool ogd_document_pointer(
 
     const _ogd_box_t *hit_box = _hit(boxes, x, y);
     _ogd_node_t *hit = hit_box == NULL ? NULL : hit_box->node;
-    bool changed = doc->hover != hit && (_shows_hover(doc->hover) || _shows_hover(hit));
+    _ogd_node_t *prev_hover = doc->hover;
+    bool changed = prev_hover != hit && (_shows_hover(prev_hover) || _shows_hover(hit));
     doc->hover = hit;
     if (phase == OGD_POINTER_PRESS && hit != NULL
         && (hit->header.flags & OGD_NODE_FLAG_DISABLED) == 0) {
         doc->pressed = hit;
-        changed = true;
+        if (hit->header.type != OGD_NODE_VIEWPORT)
+            changed = true;
+        if (hit->header.type == OGD_NODE_VIEWPORT) {
+            uint64_t now = hal_monotonic_ms();
+            int dx = x - doc->last_click_x;
+            int dy = y - doc->last_click_y;
+            if (dx < 0)
+                dx = -dx;
+            if (dy < 0)
+                dy = -dy;
+            if (doc->last_click_id == hit->header.id && now >= doc->last_click_ms
+                && now - doc->last_click_ms <= 400u && dx <= 6 && dy <= 6)
+                doc->click_count++;
+            else
+                doc->click_count = 1u;
+            doc->last_click_ms = now;
+            doc->last_click_id = hit->header.id;
+            doc->last_click_x = x;
+            doc->last_click_y = y;
+        }
         if (ogd_focusable(hit)) {
             uint32_t caret = hit->header.type == OGD_NODE_TEXT_INPUT
                                  ? ogd_text_pointer(doc, hit, hit_box->inner, x, y)
@@ -168,30 +215,53 @@ bool ogd_document_pointer(
     if (box != NULL) {
         _ogd_node_t *node = box->node;
         uint32_t type = node->header.type;
-        if (type == OGD_NODE_SLIDER && (node->header.flags & OGD_NODE_FLAG_READ_ONLY) == 0) {
-            if (_point_slider(node, box->inner, x, y)) {
-                *event = _change_event(node);
+        if (type == OGD_NODE_VIEWPORT) {
+            uint32_t kind = phase == OGD_POINTER_PRESS     ? OGD_POINTER_EVENT_PRESS
+                            : phase == OGD_POINTER_RELEASE ? OGD_POINTER_EVENT_RELEASE
+                                                           : OGD_POINTER_EVENT_MOVE;
+            uint32_t clicks = phase == OGD_POINTER_MOVE ? 0u : doc->click_count;
+            *event = _pointer_event(
+                node->header.id, x - box->inner.x, y - box->inner.y, kind, modifiers, clicks);
+            if (phase == OGD_POINTER_RELEASE)
+                doc->pressed = NULL;
+        } else {
+            if (type == OGD_NODE_SLIDER && (node->header.flags & OGD_NODE_FLAG_READ_ONLY) == 0) {
+                if (_point_slider(node, box->inner, x, y)) {
+                    *event = _change_event(node);
+                    changed = true;
+                }
+            } else if (
+                type == OGD_NODE_TEXT_INPUT && phase != OGD_POINTER_PRESS
+                && (x != doc->pointer_x || y != doc->pointer_y))
+                changed |= _select(doc, ogd_text_pointer(doc, node, box->inner, x, y), true);
+            else if ((node->header.flags & OGD_NODE_FLAG_SCROLLABLE) != 0 && phase != OGD_POINTER_PRESS) {
+                changed |= _scroll(node, box, OGD_X, (int64_t) doc->pointer_x - x);
+                changed |= _scroll(node, box, OGD_Y, (int64_t) doc->pointer_y - y);
+            }
+            if (phase == OGD_POINTER_RELEASE) {
+                if (hit == node) {
+                    if (type == OGD_NODE_CHECKBOX) {
+                        _toggle(node);
+                        *event = _change_event(node);
+                    } else if (type == OGD_NODE_BUTTON)
+                        *event = (ogd_event_t){.type = OGD_EVENT_ACTIVATE, .id = node->header.id};
+                }
+                doc->pressed = NULL;
                 changed = true;
             }
-        } else if (
-            type == OGD_NODE_TEXT_INPUT && phase != OGD_POINTER_PRESS
-            && (x != doc->pointer_x || y != doc->pointer_y))
-            changed |= _select(doc, ogd_text_pointer(doc, node, box->inner, x, y), true);
-        else if ((node->header.flags & OGD_NODE_FLAG_SCROLLABLE) != 0 && phase != OGD_POINTER_PRESS) {
-            changed |= _scroll(node, box, OGD_X, (int64_t) doc->pointer_x - x);
-            changed |= _scroll(node, box, OGD_Y, (int64_t) doc->pointer_y - y);
         }
-        if (phase == OGD_POINTER_RELEASE) {
-            if (hit == node) {
-                if (type == OGD_NODE_CHECKBOX) {
-                    _toggle(node);
-                    *event = _change_event(node);
-                } else if (type == OGD_NODE_BUTTON)
-                    *event = (ogd_event_t){.type = OGD_EVENT_ACTIVATE, .id = node->header.id};
-            }
-            doc->pressed = NULL;
-            changed = true;
-        }
+    } else if (phase == OGD_POINTER_MOVE) {
+        if (hit != NULL && hit->header.type == OGD_NODE_VIEWPORT)
+            *event = _pointer_event(
+                hit->header.id,
+                x - hit_box->inner.x,
+                y - hit_box->inner.y,
+                OGD_POINTER_EVENT_MOVE,
+                modifiers,
+                0u);
+        else if (prev_hover != NULL && prev_hover->header.type == OGD_NODE_VIEWPORT)
+            *event
+                = _pointer_event(prev_hover->header.id, 0, 0, OGD_POINTER_EVENT_LEAVE, modifiers, 0u);
     }
     doc->pointer_x = x;
     doc->pointer_y = y;

@@ -284,6 +284,12 @@ static int _protected(_ogd_layout_t *layout, uint32_t index, _ogd_axis_t axis, i
     _ogd_box_t *box = layout->boxes + index;
     if (axis == OGD_X && box->wrap_width != 0)
         return _min(size, box->wrap_width);
+    if (box->node->header.type == OGD_NODE_VIEWPORT
+        && _semantic(box->node, axis).type == OGD_SEMANTIC_SIZE_PERCENTAGE)
+        return _min(size, 2 * _inset(box->node));
+    if (axis == OGD_X && box->node->header.type == OGD_NODE_TEXT_INPUT
+        && _semantic(box->node, axis).type == OGD_SEMANTIC_SIZE_PERCENTAGE)
+        return _min(size, 2 * _inset(box->node) + _decoration(OGD_NODE_TEXT_INPUT, axis) + 1);
     return size;
 }
 
@@ -436,9 +442,14 @@ static gfx_color_t _contrast(gfx_color_t color)
     return color == GFX_PRIMARY_COLOR ? GFX_SECONDARY_COLOR : GFX_PRIMARY_COLOR;
 }
 
-static gfx_rect_t _text_area(gfx_rect_t inner)
+static gfx_rect_t _text_area(gfx_rect_t inner, bool multiline)
 {
-    return _inset_rect(inner, _decoration(OGD_NODE_TEXT_INPUT, OGD_X) / 2, 3);
+    gfx_rect_t area = _inset_rect(inner, _decoration(OGD_NODE_TEXT_INPUT, OGD_X) / 2, 3);
+    if (!multiline && area.height > GFX_TEXT_HEIGHT) {
+        area.y += (area.height - GFX_TEXT_HEIGHT) / 2;
+        area.height = GFX_TEXT_HEIGHT;
+    }
+    return area;
 }
 
 static bool _line_contains(_ogd_line_t line, uint32_t caret)
@@ -486,7 +497,7 @@ uint32_t ogd_text_pointer(
     const ogd_document_t *doc, const _ogd_node_t *node, gfx_rect_t inner, int x, int y)
 {
     _ogd_text_t text = _text(node);
-    gfx_rect_t area = _text_area(inner);
+    gfx_rect_t area = _text_area(inner, text.multiline);
     int sx = 0, sy = 0;
     if (node == doc->focus)
         _text_offset(text, area, doc->caret, &sx, &sy);
@@ -502,7 +513,7 @@ uint32_t ogd_text_pointer(
 uint32_t ogd_text_navigation(const ogd_document_t *doc, gfx_rect_t inner, uint32_t key)
 {
     _ogd_text_t text = _text(doc->focus);
-    int width = _text_area(inner).width;
+    int width = _text_area(inner, text.multiline).width;
     for (uint32_t start = 0, previous = UINT32_MAX;;) {
         _ogd_line_t line = _line(text, start, width);
         if (_line_contains(line, doc->caret)) {
@@ -712,7 +723,7 @@ static void _paint(const _ogd_layout_t *layout, gfx_framebuffer_t *fb, uint32_t 
         _fill(fb, area, bg);
         if (fg == bg && node->header.foreground == OGD_COLOR_DEFAULT)
             fg = GFX_PRIMARY_COLOR;
-        if (outline == bg)
+        if (outline == bg && type != OGD_NODE_BUTTON)
             outline = fg;
     } else if (type == OGD_NODE_BUTTON)
         _fill(fb, area, bg);
@@ -737,6 +748,7 @@ static void _paint(const _ogd_layout_t *layout, gfx_framebuffer_t *fb, uint32_t 
             if (hovered || pressed) {
                 bg = _contrast(bg);
                 _fill(fb, _inset_rect(area, border, border), bg);
+                gfx_draw_rect(fb, area.x, area.y, area.width, area.height, outline, border);
                 fg = _contrast(bg);
             }
             if (pressed && label.height > 0) {
@@ -749,7 +761,7 @@ static void _paint(const _ogd_layout_t *layout, gfx_framebuffer_t *fb, uint32_t 
     }
     case OGD_NODE_TEXT_INPUT:
         gfx_draw_rect(fb, inner.x, inner.y, inner.width, inner.height, outline, 1);
-        _draw_text(fb, text, _text_area(inner), false, fg, has_focus ? doc : NULL);
+        _draw_text(fb, text, _text_area(inner, text.multiline), false, fg, has_focus ? doc : NULL);
         break;
     case OGD_NODE_CHECKBOX:
         _draw_checkbox(fb, node, inner, fg, bg, hovered, has_focus);

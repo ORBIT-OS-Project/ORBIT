@@ -91,7 +91,7 @@ void ui_draw_fill(ui_draw_t *draw, int32_t x, int32_t y, uint32_t w, uint32_t h,
 
 void ui_draw_rect(ui_draw_t *draw, int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t color)
 {
-    if (!_draw_reserve(draw, 6u))
+    if (!_draw_reserve(draw, 7u))
         return;
     uint32_t *out = draw->words + draw->count;
     out[0] = GUI_DRAW_CMD_RECT;
@@ -100,7 +100,8 @@ void ui_draw_rect(ui_draw_t *draw, int32_t x, int32_t y, uint32_t w, uint32_t h,
     out[3] = w;
     out[4] = h;
     out[5] = color;
-    draw->count += 6u;
+    out[6] = 1u;
+    draw->count += 7u;
 }
 
 void ui_draw_line(ui_draw_t *draw, int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t color)

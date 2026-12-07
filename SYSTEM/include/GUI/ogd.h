@@ -129,6 +129,22 @@ typedef struct
 } ogd_expose_event_t;
 
 enum {
+    OGD_POINTER_EVENT_MOVE = 1,
+    OGD_POINTER_EVENT_PRESS = 2,
+    OGD_POINTER_EVENT_RELEASE = 3,
+    OGD_POINTER_EVENT_LEAVE = 4,
+};
+
+typedef struct
+{
+    int32_t x;
+    int32_t y;
+    uint32_t kind;
+    uint32_t modifiers;
+    uint32_t clicks;
+} ogd_pointer_event_t;
+
+enum {
     OGD_UPDATE_FLAGS = 1u << 0,
     OGD_UPDATE_LABEL = 1u << 1,
     OGD_UPDATE_DATA = 1u << 2,
@@ -148,6 +164,7 @@ enum {
     OGD_EVENT_STATE,
     OGD_EVENT_OVERFLOW,
     OGD_EVENT_EXPOSE,
+    OGD_EVENT_POINTER,
 };
 
 typedef struct
@@ -159,6 +176,7 @@ typedef struct
         ogd_text_input_data_t text_input;
         ogd_state_event_t state;
         ogd_expose_event_t expose;
+        ogd_pointer_event_t pointer;
         uint8_t bytes[40];
     } data;
 } ogd_event_t;

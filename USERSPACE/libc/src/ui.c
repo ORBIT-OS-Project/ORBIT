@@ -513,8 +513,11 @@ orbit_status_t ui_set_checked(rsrc_handle_t surface, uint32_t id, bool checked)
 orbit_status_t ui_set_flags(rsrc_handle_t surface, uint32_t type, uint32_t id, uint32_t flags)
 {
     uint32_t data_size = _node_data_size(type);
-    ogd_range_data_t dummy_range = {.step = 1};
-    const void *dummy = type == OGD_NODE_SLIDER ? (const void *) &dummy_range : NULL;
+    uint8_t dummy[16] = {0};
+    if (type == OGD_NODE_SLIDER) {
+        ogd_range_data_t range = {.step = 1};
+        memcpy(dummy, &range, sizeof(range));
+    }
     ogd_node_t node = {
         .type = type,
         .id = id,
@@ -522,7 +525,8 @@ orbit_status_t ui_set_flags(rsrc_handle_t surface, uint32_t type, uint32_t id, u
         .width = {OGD_SEMANTIC_SIZE_AUTO, 0u},
         .height = {OGD_SEMANTIC_SIZE_AUTO, 0u},
     };
-    return _send_update(surface, OGD_UPDATE_FLAGS, &node, dummy, data_size, NULL, 0);
+    return _send_update(
+        surface, OGD_UPDATE_FLAGS, &node, data_size != 0 ? dummy : NULL, data_size, NULL, 0);
 }
 
 orbit_status_t ui_get_text(
