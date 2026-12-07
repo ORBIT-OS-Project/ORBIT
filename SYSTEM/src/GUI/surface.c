@@ -263,7 +263,7 @@ static core_status_t _create(
     _surface_store_t *store, vm_task_t *creator, gui_surface_info_t info, _surface_t **out_surface)
 {
     _surface_t *surface;
-    if ((info.flags & ~GUI_SURFACE_RESIZABLE) != 0)
+    if ((info.flags & ~(GUI_SURFACE_RESIZABLE | GUI_SURFACE_TAB)) != 0)
         return CORE_ERROR_INVALID_ARGUMENT;
     if (store->max_width == 0)
         return CORE_ERROR_NOT_SUPPORTED;
@@ -1496,20 +1496,8 @@ bool gui_surface_snapshot(
     return true;
 }
 
-static _ogd_scroll_t _root_scroll(const _ogd_node_t *root, const _ogd_box_t *box, _ogd_axis_t axis)
+bool gui_surface_draw(core_t *core, uint32_t number, gfx_framebuffer_t *fb, gfx_rect_t viewport)
 {
-    int limit = box->scroll_max[axis];
-    if (limit == 0 || (root->header.flags & (OGD_NODE_FLAG_HIDDEN | OGD_NODE_FLAG_DISABLED)) != 0)
-        return (_ogd_scroll_t){0};
-    int offset = root->scroll[axis] < limit ? root->scroll[axis] : limit;
-    int page = axis == OGD_X ? box->inner.width : box->inner.height;
-    return (_ogd_scroll_t){offset, limit, page};
-}
-
-bool gui_surface_draw(
-    core_t *core, uint32_t number, gfx_framebuffer_t *fb, gfx_rect_t viewport, _ogd_scroll_t *scroll)
-{
-    scroll[OGD_X] = scroll[OGD_Y] = (_ogd_scroll_t){0};
     _surface_store_t *store;
     _surface_t *surface = _acquire(core, number, &store);
     if (surface == NULL)
@@ -1522,44 +1510,12 @@ bool gui_surface_draw(
         _ogd_box_t *boxes = ogd_document_layout(
             &store->scratch, doc, _layout_viewport(surface, viewport), viewport);
         drawn = boxes != NULL;
-        if (drawn) {
-            scroll[OGD_X] = _root_scroll(doc->root, boxes, OGD_X);
-            scroll[OGD_Y] = _root_scroll(doc->root, boxes, OGD_Y);
+        if (drawn)
             ogd_document_paint(doc, boxes, fb, (surface->info.flags & GUI_SURFACE_FOCUSED) != 0);
-        }
         mem_arena_temp_end(temp);
     }
     hal_lock_release(&_surface_lock);
     return drawn;
-}
-
-_ogd_scroll_t gui_surface_scroll(
-    core_t *core, uint32_t number, gfx_rect_t viewport, _ogd_axis_t axis, int offset)
-{
-    _ogd_scroll_t info = {0};
-    _surface_store_t *store;
-    _surface_t *surface = _acquire(core, number, &store);
-    if (surface == NULL)
-        return info;
-    ogd_document_t *doc = surface->document;
-    if (doc != NULL) {
-        mem_arena_temp_t temp = mem_arena_temp_begin(&store->scratch);
-        _ogd_box_t *boxes = ogd_document_layout(
-            &store->scratch, doc, _layout_viewport(surface, viewport), viewport);
-        if (boxes != NULL) {
-            info = _root_scroll(doc->root, boxes, axis);
-            int target = offset < info.limit ? offset : info.limit;
-            if (target >= 0 && info.limit > 0) {
-                doc->root->scroll[axis] = target;
-                if (target != info.offset)
-                    surface->revision = _touch(store);
-                info.offset = target;
-            }
-        }
-        mem_arena_temp_end(temp);
-    }
-    hal_lock_release(&_surface_lock);
-    return info;
 }
 
 void gui_surface_present(core_t *core, uint32_t number, gfx_rect_t viewport, uint32_t flags)

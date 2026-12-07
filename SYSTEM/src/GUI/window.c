@@ -13,7 +13,7 @@
 #define WINDOW_TAB_WIDTH 120
 #define WINDOW_HEADER_BUTTON_WIDTH 24
 #define WINDOW_TAB_CLOSE_SIZE 11
-#define WINDOW_SCROLLBAR_SIZE 13
+#define WINDOW_GRIP_SIZE 13
 #define WINDOW_BORDER_SIZE 3
 #define WINDOW_FRAME_INSET 1
 #define TITLE_HEIGHT 30
@@ -34,7 +34,6 @@ enum {
 typedef struct
 {
     gfx_rect_t frame, title, viewport, grip;
-    gfx_rect_t scrollbars[2];
 } _window_layout_t;
 
 gfx_rect_t gui_window_rect(int x, int y, int width, int height)
@@ -154,86 +153,18 @@ static _window_layout_t _window_layout(const _gui_window_t *window)
 {
     _window_layout_t layout;
     int x = window->x, y = window->y + TITLE_HEIGHT - 1;
-    int right = x + window->width - WINDOW_SCROLLBAR_SIZE;
-    int bottom = window->y + window->height - WINDOW_SCROLLBAR_SIZE;
+    int right = x + window->width - WINDOW_GRIP_SIZE;
+    int bottom = window->y + window->height - WINDOW_GRIP_SIZE;
 
     layout.frame = gui_window_rect(x, window->y, window->width, window->height);
     layout.title = gui_window_rect(x, window->y, window->width, TITLE_HEIGHT);
     layout.viewport = gui_window_rect(
         x + WINDOW_BORDER_SIZE,
         y + WINDOW_BORDER_SIZE,
-        right - x - WINDOW_BORDER_SIZE - 1,
+        window->width - 2 * WINDOW_BORDER_SIZE,
         bottom - y - WINDOW_BORDER_SIZE - 1);
-    layout.scrollbars[OGD_Y] = gui_window_rect(right, y, WINDOW_SCROLLBAR_SIZE, bottom - y + 1);
-    layout.scrollbars[OGD_X] = gui_window_rect(x, bottom, right - x + 1, WINDOW_SCROLLBAR_SIZE);
-    layout.grip = gui_window_rect(right, bottom, WINDOW_SCROLLBAR_SIZE, WINDOW_SCROLLBAR_SIZE);
+    layout.grip = gui_window_rect(right, bottom, WINDOW_GRIP_SIZE, WINDOW_GRIP_SIZE);
     return layout;
-}
-
-typedef struct
-{
-    int track_end, thumb_start, thumb_length, travel;
-} _scrollbar_t;
-
-static _scrollbar_t _scrollbar_geometry(int extent, _ogd_scroll_t scroll)
-{
-    int size = WINDOW_SCROLLBAR_SIZE;
-    int track = extent - 2 * size;
-    if (scroll.limit <= 0 || track <= 0)
-        return (_scrollbar_t){0};
-    int length = (int) ((int64_t) track * scroll.page / (scroll.page + scroll.limit));
-    length = gui_window_limit(length, size, track);
-    int travel = track - length;
-    int start = size + (int) ((int64_t) travel * scroll.offset / scroll.limit);
-    return (_scrollbar_t){size + track, start, length, travel};
-}
-
-static int _scrollbar_pointer(gfx_rect_t bar, _ogd_axis_t axis, int x, int y)
-{
-    return axis == OGD_Y ? y - bar.y : x - bar.x;
-}
-
-static void _scrollbar_input(
-    _desktop_t *desktop, const _gui_window_t *window, _ogd_axis_t axis, bool drag)
-{
-    uint32_t number = window->tabs[window->active_tab].number;
-    if (drag && number != desktop->scroll_surface) {
-        desktop->action = GUI_DESKTOP_IDLE;
-        return;
-    }
-
-    core_t *core = desktop->client.core;
-    _window_layout_t layout = _window_layout(window);
-    gfx_rect_t bar = layout.scrollbars[axis];
-    _ogd_scroll_t scroll = gui_surface_scroll(core, number, layout.viewport, axis, -1);
-    _scrollbar_t geometry = _scrollbar_geometry(axis == OGD_Y ? bar.height : bar.width, scroll);
-    if (geometry.thumb_length == 0)
-        return;
-
-    int point = _scrollbar_pointer(bar, axis, desktop->pointer_x, desktop->pointer_y);
-    int offset = scroll.offset;
-    if (drag) {
-        if (geometry.travel == 0)
-            return;
-        int position = gui_window_limit(
-            point - WINDOW_SCROLLBAR_SIZE - desktop->scroll_grab, 0, geometry.travel);
-        offset = (int) ((int64_t) position * scroll.limit / geometry.travel);
-    } else if (point < WINDOW_SCROLLBAR_SIZE)
-        offset -= GFX_TEXT_HEIGHT;
-    else if (point >= geometry.track_end)
-        offset += GFX_TEXT_HEIGHT;
-    else if (point < geometry.thumb_start)
-        offset -= scroll.page;
-    else if (point >= geometry.thumb_start + geometry.thumb_length)
-        offset += scroll.page;
-    else {
-        desktop->action = GUI_DESKTOP_SCROLL_WINDOW;
-        desktop->scroll_surface = number;
-        desktop->scroll_axis = axis;
-        desktop->scroll_grab = point - geometry.thumb_start;
-        return;
-    }
-    gui_surface_scroll(core, number, layout.viewport, axis, offset < 0 ? 0 : offset);
 }
 
 _gui_window_t *gui_window_activate(_desktop_t *desktop, int index)
@@ -351,8 +282,8 @@ static bool _open_window(_desktop_t *desktop, const _gui_surface_view_t *surface
     int top = _window_desktop_top(&desktop->screen);
     int work_height = _window_desktop_height(&desktop->screen);
     int screen_width = desktop->screen.ui_width;
-    int chrome_width = WINDOW_SCROLLBAR_SIZE + WINDOW_BORDER_SIZE + 2;
-    int chrome_height = TITLE_HEIGHT + WINDOW_SCROLLBAR_SIZE + WINDOW_BORDER_SIZE + 1;
+    int chrome_width = 2 * WINDOW_BORDER_SIZE;
+    int chrome_height = TITLE_HEIGHT + WINDOW_GRIP_SIZE + WINDOW_BORDER_SIZE + 1;
     int width = surface->info.width >= (uint32_t) screen_width ? screen_width
                                                                : (int) surface->info.width;
     int height = surface->info.height >= (uint32_t) work_height ? work_height
@@ -610,11 +541,6 @@ static void _window_pointer_move(_desktop_t *desktop, int x, int y)
     if (desktop->action == GUI_DESKTOP_IDLE || desktop->window_count == 0)
         return;
     window = desktop->windows + desktop->window_count - 1;
-    if (desktop->action == GUI_DESKTOP_SCROLL_WINDOW) {
-        if ((desktop->scroll_axis == OGD_Y ? dy : dx) != 0)
-            _scrollbar_input(desktop, window, desktop->scroll_axis, true);
-        return;
-    }
     if (desktop->action != GUI_DESKTOP_RESIZE_WINDOW && !desktop->drag_started) {
         int from_x = x - desktop->drag_x, from_y = y - desktop->drag_y;
         if (from_x >= -3 && from_x <= 3 && from_y >= -3 && from_y <= 3)
@@ -705,10 +631,6 @@ static void _window_pointer_press(_desktop_t *desktop, int index, int x, int y)
     } else if (gui_window_inside_rect(x, y, &layout.grip)) {
         if (!window->maximized)
             desktop->action = GUI_DESKTOP_RESIZE_WINDOW;
-    } else if (gui_window_inside_rect(x, y, &layout.scrollbars[OGD_Y])) {
-        _scrollbar_input(desktop, window, OGD_Y, false);
-    } else if (gui_window_inside_rect(x, y, &layout.scrollbars[OGD_X])) {
-        _scrollbar_input(desktop, window, OGD_X, false);
     } else if (gui_window_inside_rect(x, y, &layout.viewport))
         desktop->pointer_capture = (uint64_t) window->tabs[window->active_tab].number + 1u;
 }
@@ -894,39 +816,6 @@ static void _draw_window_tabs(
     }
 }
 
-static void _fill_scrollbar_part(
-    gfx_framebuffer_t *fb,
-    gfx_rect_t bar,
-    bool vertical,
-    int start,
-    int length,
-    int inset,
-    gfx_color_t color)
-{
-    int cross = WINDOW_SCROLLBAR_SIZE - 2 * inset;
-    gfx_fill_area(
-        fb,
-        bar.x + (vertical ? inset : start),
-        bar.y + (vertical ? start : inset),
-        vertical ? cross : length,
-        vertical ? length : cross,
-        color);
-}
-
-static void _draw_scroll_arrow(
-    gfx_framebuffer_t *fb, gfx_rect_t bar, bool vertical, int offset, bool reverse, bool hovered)
-{
-    int size = WINDOW_SCROLLBAR_SIZE;
-    int center = size / 2;
-    if (hovered)
-        _fill_scrollbar_part(fb, bar, vertical, offset + 1, size - 2, 1, GFX_SECONDARY_COLOR);
-    gfx_color_t color = hovered ? GFX_PRIMARY_COLOR : GFX_SECONDARY_COLOR;
-    for (int row = 0; row < 3; ++row) {
-        int along = offset + center + (reverse ? 1 - row : row - 1);
-        _fill_scrollbar_part(fb, bar, vertical, along, 1, center - row, color);
-    }
-}
-
 static void _draw_resize_grip(gfx_framebuffer_t *fb, int x, int y, int size)
 {
     gfx_draw_rect(fb, x, y, size, size, GFX_SECONDARY_COLOR, 1);
@@ -934,45 +823,6 @@ static void _draw_resize_grip(gfx_framebuffer_t *fb, int x, int y, int size)
     int bottom = y + size - 3;
     for (int stroke = 2; stroke <= 8; stroke += 3)
         gfx_draw_line(fb, right - stroke, bottom, right, bottom - stroke, GFX_SECONDARY_COLOR);
-}
-
-static void _draw_scrollbar_grip(
-    gfx_framebuffer_t *fb, gfx_rect_t bar, bool vertical, int start, int length, gfx_color_t color)
-{
-    if (length < 7)
-        return;
-    int center = start + (length - 1) / 2;
-    int inset = WINDOW_SCROLLBAR_SIZE / 2 - 2;
-    for (int offset = -2; offset <= 2; offset += 2)
-        _fill_scrollbar_part(fb, bar, vertical, center + offset, 1, inset, color);
-}
-
-static void _draw_scrollbar(
-    gfx_framebuffer_t *fb, gfx_rect_t bar, _ogd_axis_t axis, _ogd_scroll_t scroll, int point)
-{
-    bool vertical = axis == OGD_Y;
-    int size = WINDOW_SCROLLBAR_SIZE;
-    int extent = vertical ? bar.height : bar.width;
-    _scrollbar_t geometry = _scrollbar_geometry(extent, scroll);
-    gfx_draw_rect(fb, bar.x, bar.y, bar.width, bar.height, GFX_SECONDARY_COLOR, 1);
-    if (geometry.thumb_length == 0) {
-        _draw_scrollbar_grip(fb, bar, vertical, 0, extent, GFX_SECONDARY_COLOR);
-        return;
-    }
-    int end = geometry.track_end;
-    int start = geometry.thumb_start;
-    int length = geometry.thumb_length;
-    bool thumb_hover = point >= start && point < start + length;
-    _fill_scrollbar_part(fb, bar, vertical, size - 1, 1, 0, GFX_SECONDARY_COLOR);
-    _fill_scrollbar_part(fb, bar, vertical, end, 1, 0, GFX_SECONDARY_COLOR);
-    _fill_scrollbar_part(fb, bar, vertical, start - 1, 1, 0, GFX_SECONDARY_COLOR);
-    _fill_scrollbar_part(fb, bar, vertical, start + length, 1, 0, GFX_SECONDARY_COLOR);
-    if (thumb_hover)
-        _fill_scrollbar_part(fb, bar, vertical, start, length, 1, GFX_SECONDARY_COLOR);
-    _draw_scroll_arrow(fb, bar, vertical, 0, false, point >= 0 && point < size);
-    _draw_scroll_arrow(fb, bar, vertical, end, true, point >= end);
-    _draw_scrollbar_grip(
-        fb, bar, vertical, start, length, thumb_hover ? GFX_PRIMARY_COLOR : GFX_SECONDARY_COLOR);
 }
 
 static void _draw_window_menu(gfx_framebuffer_t *fb, const _gui_window_t *window)
@@ -994,13 +844,8 @@ static bool _draw_window(
         return true;
     gfx_rect_t frame = layout.frame;
     gfx_fill_area(fb, frame.x, frame.y, frame.width, frame.height, GFX_PRIMARY_COLOR);
-    _ogd_scroll_t scroll[2];
     if (!gui_surface_draw(
-            desktop->client.core,
-            window->tabs[window->active_tab].number,
-            fb,
-            layout.viewport,
-            scroll))
+            desktop->client.core, window->tabs[window->active_tab].number, fb, layout.viewport))
         return false;
     int body_top = layout.title.y + layout.title.height - 1;
     gfx_draw_rect(
@@ -1011,32 +856,10 @@ static bool _draw_window(
         frame.y + frame.height - body_top,
         GFX_SECONDARY_COLOR,
         1);
-    _draw_scrollbar(
-        fb, layout.scrollbars[OGD_Y], OGD_Y, scroll[OGD_Y], window->scrollbar_hover[OGD_Y] - 1);
-    _draw_scrollbar(
-        fb, layout.scrollbars[OGD_X], OGD_X, scroll[OGD_X], window->scrollbar_hover[OGD_X] - 1);
     _draw_resize_grip(fb, layout.grip.x, layout.grip.y, layout.grip.width);
     _draw_window_tabs(desktop, window, incoming);
     _draw_window_menu(fb, window);
     return true;
-}
-
-static void _scrollbar_update_hover(_desktop_t *desktop, _gui_window_t *window, bool can_hover)
-{
-    _window_layout_t layout = _window_layout(window);
-    int x = desktop->pointer_x, y = desktop->pointer_y;
-    can_hover = can_hover && !gui_window_inside_rect(x, y, &layout.grip);
-    for (_ogd_axis_t axis = OGD_X; axis <= OGD_Y; axis++) {
-        gfx_rect_t bar = layout.scrollbars[axis];
-        int point = 0;
-        if (can_hover && gui_window_inside_rect(x, y, &bar))
-            point = _scrollbar_pointer(bar, axis, x, y) + 1;
-        if (point != window->scrollbar_hover[axis]) {
-            window->scrollbar_hover[axis] = point;
-            if (!window->minimized)
-                gui_render_damage_ui(desktop, bar.x, bar.y, bar.width, bar.height);
-        }
-    }
 }
 
 static void _window_update_hover(_desktop_t *desktop)
@@ -1052,7 +875,6 @@ static void _window_update_hover(_desktop_t *desktop)
             gfx_rect_t rect = _window_menu_rect(window);
             item = gui_menu_item_at(&rect, x, y);
         }
-        _scrollbar_update_hover(desktop, window, i == top && !window->menu_open);
         if (header != window->hovered_header || item != window->hovered_item) {
             window->hovered_header = header;
             window->hovered_item = item;
