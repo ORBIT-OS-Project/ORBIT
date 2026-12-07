@@ -554,3 +554,43 @@ TEST("Input writes wake the reading task until it exits")
     core_rsrc_task_destroy(&driver);
     _destroy(&task);
 }
+
+TEST("Namespace roots list and describe mounted children")
+{
+    const uint32_t program[] = {
+        PROGRAM_HEADER(9),
+        FUNCTION_HEADER(0, 1, 1, 0),
+        INSTRUCTION0(VM_OPCODE_EXIT),
+    };
+    vm_task_t task;
+    core_rsrc_handle_t root;
+    core_rsrc_result_t result;
+    core_fs_info_t info;
+
+    _init_task_with_tmpfs(program, sizeof(program), &task);
+    core_rsrc_request_t desc = {
+        .op = CORE_RSRC_DESCRIBE,
+        .path = "file://",
+        .max_bytes = sizeof(info),
+    };
+    assert(core_rsrc_call(&task, &desc, &result, _scratch()) == CORE_OK);
+    assert(result.byte_count == sizeof(info));
+    memcpy(&info, result.bytes, sizeof(info));
+    assert(info.kind == CORE_RSRC_KIND_DIRECTORY && info.child_count == 1);
+
+    assert(_open_path(&task, "file://", CORE_FS_RIGHT_LIST, &root) == CORE_OK);
+    core_rsrc_request_t list = {
+        .op = CORE_RSRC_LIST,
+        .handle = root,
+        .cursor = 0,
+        .max_bytes = 64,
+    };
+    assert(core_rsrc_call(&task, &list, &result, _scratch()) == CORE_OK);
+    assert(result.byte_count == 8u + 6u);
+    uint32_t entry_size = 0, kind = 0;
+    memcpy(&entry_size, result.bytes, 4u);
+    memcpy(&kind, (const uint8_t *) result.bytes + 4u, 4u);
+    assert(entry_size == 14u && kind == CORE_RSRC_KIND_DIRECTORY);
+    assert(memcmp((const uint8_t *) result.bytes + 8u, "system", 6u) == 0);
+    _destroy(&task);
+}

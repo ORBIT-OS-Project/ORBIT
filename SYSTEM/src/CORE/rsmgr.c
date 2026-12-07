@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0
  */
 
+#include <CORE/fs.h>
 #include <CORE/hal.h>
 #include <string.h>
 
@@ -284,6 +285,109 @@ static size_t _path_size(const char *path, size_t root_size)
     return size;
 }
 
+static const char *_namespace_child(
+    const char *dir_path, size_t root_size, size_t path_size, const char *mount_path, size_t *out_len)
+{
+    size_t mount_size = strlen(mount_path);
+    if (mount_size <= path_size || strncmp(mount_path, dir_path, path_size) != 0)
+        return NULL;
+    if (path_size != root_size && mount_path[path_size] != '/')
+        return NULL;
+    const char *seg = mount_path + path_size + (path_size == root_size ? 0u : 1u);
+    if (*seg == '\0')
+        return NULL;
+    const char *slash = strchr(seg, '/');
+    *out_len = slash == NULL ? strlen(seg) : (size_t) (slash - seg);
+    return seg;
+}
+
+static bool _namespace_seen(
+    const _core_rsrc_mount_t *head,
+    const _core_rsrc_mount_t *limit,
+    const char *dir_path,
+    size_t root_size,
+    size_t path_size,
+    const char *seg,
+    size_t seg_len)
+{
+    for (const _core_rsrc_mount_t *m = head; m != limit; m = m->next) {
+        size_t other_len = 0;
+        const char *other = _namespace_child(dir_path, root_size, path_size, m->path, &other_len);
+        if (other != NULL && other_len == seg_len && memcmp(other, seg, seg_len) == 0)
+            return true;
+    }
+    return false;
+}
+
+static core_status_t _namespace_describe(
+    core_rsrc_job_t *job, core_t *core, const char *dir_path, void **out_bytes, uint32_t *out_size)
+{
+    size_t root_size = _path_root_size(dir_path), path_size = _path_size(dir_path, root_size);
+    core_fs_info_t *info = core_rsrc_job_alloc(job, sizeof(*info));
+    if (info == NULL)
+        return CORE_ERROR_NO_MEMORY;
+    uint64_t count = 0;
+    hal_lock_acquire(&_mount_lock);
+    for (const _core_rsrc_mount_t *m = core->rsrc_mounts; m != NULL; m = m->next) {
+        size_t seg_len = 0;
+        const char *seg = _namespace_child(dir_path, root_size, path_size, m->path, &seg_len);
+        if (seg != NULL
+            && !_namespace_seen(core->rsrc_mounts, m, dir_path, root_size, path_size, seg, seg_len))
+            count++;
+    }
+    hal_lock_release(&_mount_lock);
+    *info = (core_fs_info_t){
+        .kind = CORE_RSRC_KIND_DIRECTORY,
+        .size = 0,
+        .child_count = count,
+    };
+    *out_bytes = info;
+    *out_size = sizeof(*info);
+    return CORE_OK;
+}
+
+static core_status_t _namespace_list(
+    core_rsrc_job_t *job,
+    core_t *core,
+    const char *dir_path,
+    uint64_t cursor,
+    uint32_t max_bytes,
+    void **out_bytes,
+    uint32_t *out_size)
+{
+    size_t root_size = _path_root_size(dir_path), path_size = _path_size(dir_path, root_size);
+    if (max_bytes == 0)
+        return core_rsrc_copy_out(job, NULL, 0, out_bytes, out_size);
+    uint8_t *buffer = core_rsrc_job_alloc(job, max_bytes);
+    if (buffer == NULL)
+        return CORE_ERROR_NO_MEMORY;
+    uint32_t written = 0;
+    uint64_t position = 0;
+    hal_lock_acquire(&_mount_lock);
+    for (const _core_rsrc_mount_t *m = core->rsrc_mounts; m != NULL; m = m->next) {
+        size_t seg_len = 0;
+        const char *seg = _namespace_child(dir_path, root_size, path_size, m->path, &seg_len);
+        if (seg == NULL
+            || _namespace_seen(core->rsrc_mounts, m, dir_path, root_size, path_size, seg, seg_len))
+            continue;
+        char *name = core_rsrc_job_alloc(job, seg_len + 1u);
+        if (name == NULL) {
+            hal_lock_release(&_mount_lock);
+            return CORE_ERROR_NO_MEMORY;
+        }
+        memcpy(name, seg, seg_len);
+        name[seg_len] = '\0';
+        if (core_rsrc_list_add(
+                buffer, max_bytes, &written, &position, cursor, CORE_RSRC_KIND_DIRECTORY, name)
+            < 0)
+            break;
+    }
+    hal_lock_release(&_mount_lock);
+    *out_bytes = buffer;
+    *out_size = written;
+    return CORE_OK;
+}
+
 static core_status_t _resolve_mount(
     core_t *core,
     vm_task_t *caller,
@@ -473,7 +577,10 @@ static core_status_t _dispatch(core_rsrc_job_t *job)
                          ? CORE_ERROR_NOT_DIRECTORY
                          : CORE_OK;
         else if (status == CORE_OK && request->op == CORE_RSRC_DESCRIBE)
-            status = mount->ops.describe == NULL
+            status = mount == &_namespace
+                         ? _namespace_describe(
+                               job, worker->core, path, &result->bytes, &result->byte_count)
+                     : mount->ops.describe == NULL
                          ? CORE_ERROR_NOT_SUPPORTED
                          : mount->ops.describe(
                                job, mount->context, resource, &result->bytes, &result->byte_count);
@@ -496,15 +603,23 @@ static core_status_t _dispatch(core_rsrc_job_t *job)
         if (!_mounted(mount))
             status = CORE_ERROR_BAD_HANDLE;
         else if (request->op == CORE_RSRC_LIST)
-            status = mount->ops.list == NULL ? CORE_ERROR_NOT_SUPPORTED
-                                             : mount->ops.list(
-                                                   job,
-                                                   mount->context,
-                                                   handle->resource,
-                                                   request->cursor,
-                                                   request->max_bytes,
-                                                   &result->bytes,
-                                                   &result->byte_count);
+            status = mount == &_namespace      ? _namespace_list(
+                                                     job,
+                                                     worker->core,
+                                                     handle->path,
+                                                     request->cursor,
+                                                     request->max_bytes,
+                                                     &result->bytes,
+                                                     &result->byte_count)
+                     : mount->ops.list == NULL ? CORE_ERROR_NOT_SUPPORTED
+                                               : mount->ops.list(
+                                                     job,
+                                                     mount->context,
+                                                     handle->resource,
+                                                     request->cursor,
+                                                     request->max_bytes,
+                                                     &result->bytes,
+                                                     &result->byte_count);
         else
             status = mount->ops.control == NULL ? CORE_ERROR_NOT_SUPPORTED
                                                 : mount->ops.control(
