@@ -597,7 +597,7 @@ static void _window_pointer_press(_desktop_t *desktop, int index, int x, int y)
     case WINDOW_BUTTON_ADD_TAB: {
         uint32_t number;
         if (window->tab_count < WINDOW_MAX_TABS
-            && gui_desktop_open_app(desktop, GUI_DEMO_PATH, "New Tab", &number)) {
+            && gui_desktop_open_app(desktop, GUI_FILES_PATH, "Files", &number)) {
             window->tabs[window->tab_count] = (_gui_tab_t){.number = number};
             window->active_tab = window->tab_count++;
         }

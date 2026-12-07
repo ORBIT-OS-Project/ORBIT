@@ -325,7 +325,7 @@ static void _activate_menu_item(_desktop_t *desktop, _menubar_menu_t menu, int i
     else if (menu == MENUBAR_MENU_ORBIT && item == 2)
         hal_shutdown(desktop->client.core);
     else if (menu == MENUBAR_MENU_FILE && item == 0)
-        gui_desktop_open_app(desktop, GUI_DEMO_PATH, "New Window", NULL);
+        gui_desktop_open_app(desktop, GUI_FILES_PATH, "Files", NULL);
     else if (menu == MENUBAR_MENU_FILE && item == 1 && index >= 0)
         gui_window_close(desktop, index);
 }

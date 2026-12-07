@@ -155,7 +155,7 @@ bool gui_desktop_launch(core_t *core, const char *display_path)
         != CORE_OK)
         goto cleanup;
     gui_surface_set_screen(core, &desktop.screen);
-    gui_desktop_open_app(&desktop, GUI_ABOUT_PATH, "Files", NULL);
+    gui_desktop_open_app(&desktop, GUI_FILES_PATH, "Files", NULL);
     success = _desktop_loop(&desktop);
     gui_surface_unmount(core);
 cleanup:
