@@ -257,3 +257,23 @@ orbit_status_t ui_image_destroy(rsrc_handle_t surface, uint32_t image_id)
     return rsrc_control(
         surface, GUI_SURFACE_OP_DESTROY_IMAGE, &image_id, sizeof(image_id), NULL, 0, NULL);
 }
+
+orbit_status_t ui_text_width_n(
+    rsrc_handle_t surface, const char *text, uint32_t len, uint32_t *out_width)
+{
+    if (out_width == NULL || (len != 0 && text == NULL))
+        return ORBIT_ERR_INVALID_ARGUMENT;
+    uint32_t written = 0;
+    orbit_status_t status = rsrc_control(
+        surface, GUI_SURFACE_OP_TEXT_WIDTH, text, len, out_width, sizeof(*out_width), &written);
+    if (status != ORBIT_OK)
+        return status;
+    return written == sizeof(*out_width) ? ORBIT_OK : ORBIT_ERR_INVALID_ARGUMENT;
+}
+
+orbit_status_t ui_text_width(rsrc_handle_t surface, const char *text, uint32_t *out_width)
+{
+    if (text == NULL)
+        return ORBIT_ERR_INVALID_ARGUMENT;
+    return ui_text_width_n(surface, text, (uint32_t) strlen(text), out_width);
+}

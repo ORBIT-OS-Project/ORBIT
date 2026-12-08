@@ -49,6 +49,9 @@ uint32_t ui_color_rgb(const ogd_expose_event_t *expose, uint8_t r, uint8_t g, ui
 orbit_status_t ui_image_create_mask(
     rsrc_handle_t surface, uint32_t width, uint32_t height, const uint8_t *bits, uint32_t *out_id);
 orbit_status_t ui_image_destroy(rsrc_handle_t surface, uint32_t image_id);
+orbit_status_t ui_text_width(rsrc_handle_t surface, const char *text, uint32_t *out_width);
+orbit_status_t ui_text_width_n(
+    rsrc_handle_t surface, const char *text, uint32_t len, uint32_t *out_width);
 
 #define UI_DRAW(surface, draw, viewport_id) \
     for (int _ui_once = (ui_draw_begin((draw), (viewport_id)), 1); _ui_once; \

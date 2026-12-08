@@ -907,3 +907,83 @@ TEST("VIEWPORT emits POINTER events with double-click")
 
     _destroy(&task);
 }
+
+TEST("TEXT_WIDTH measures default font strings and validates input")
+{
+    vm_task_t task;
+    core_rsrc_handle_t edit, events;
+    void *out = NULL;
+    uint32_t out_size = 0;
+
+    _open_test_surface(&task, &edit, &events);
+
+    assert(
+        _control_handle(&task, edit, GUI_SURFACE_OP_TEXT_WIDTH, NULL, 0, 4, &out, &out_size)
+        == CORE_OK);
+    assert(out_size == 4u && ogd_word(out) == 0u);
+
+    const char *sample = "Hello, ORBIT!";
+    assert(
+        _control_handle(
+            &task,
+            edit,
+            GUI_SURFACE_OP_TEXT_WIDTH,
+            sample,
+            (uint32_t) strlen(sample),
+            4,
+            &out,
+            &out_size)
+        == CORE_OK);
+    assert(out_size == 4u && ogd_word(out) == (uint32_t) gfx_text_width(sample));
+
+    const char utf8[] = "a\xc3\xa9"
+                        "b";
+    assert(
+        _control_handle(
+            &task,
+            edit,
+            GUI_SURFACE_OP_TEXT_WIDTH,
+            utf8,
+            (uint32_t) (sizeof(utf8) - 1u),
+            4,
+            &out,
+            &out_size)
+        == CORE_OK);
+    assert(out_size == 4u && ogd_word(out) == (uint32_t) gfx_text_width("a?b"));
+
+    const uint8_t bad_utf8[1] = {0xffu};
+    assert(
+        _control_handle(&task, edit, GUI_SURFACE_OP_TEXT_WIDTH, bad_utf8, 1u, 4, &out, &out_size)
+        == CORE_ERROR_INVALID_ARGUMENT);
+
+    const uint8_t with_nul[3] = {'a', 0u, 'b'};
+    assert(
+        _control_handle(&task, edit, GUI_SURFACE_OP_TEXT_WIDTH, with_nul, 3u, 4, &out, &out_size)
+        == CORE_ERROR_INVALID_ARGUMENT);
+
+    assert(
+        _control_handle(
+            &task,
+            edit,
+            GUI_SURFACE_OP_TEXT_WIDTH,
+            sample,
+            (uint32_t) strlen(sample),
+            2,
+            &out,
+            &out_size)
+        == CORE_ERROR_OUT_OF_RANGE);
+
+    assert(
+        _control_handle(
+            &task,
+            events,
+            GUI_SURFACE_OP_TEXT_WIDTH,
+            sample,
+            (uint32_t) strlen(sample),
+            4,
+            &out,
+            &out_size)
+        == CORE_ERROR_PERMISSION_DENIED);
+
+    _destroy(&task);
+}

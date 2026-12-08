@@ -9,7 +9,8 @@ OCC_DEP := $(filter $(OCC_BUILD)/bin/occ,$(OCC))
 LIBC_SRCS := $(wildcard $(LIBC_DIR)/src/*.c)
 LIBC_OBJS := $(patsubst $(LIBC_DIR)/src/%.c,$(BUILD_DIR)/libc/%.o,$(LIBC_SRCS))
 LIBC_HEADERS := $(wildcard $(LIBC_DIR)/include/*.h) $(wildcard $(LIBC_DIR)/include/orbit/*.h)
-PROGRAMS := $(patsubst apps/%.c,$(BUILD_DIR)/apps/%.orb,$(wildcard apps/*.c))
+APPS := $(sort $(patsubst apps/%/Makefile,%,$(wildcard apps/*/Makefile)))
+PROGRAMS := $(patsubst %,$(BUILD_DIR)/apps/%.orb,$(APPS))
 APP_HEADERS := $(LIBC_HEADERS) $(SYSTEM_DIR)/include/CORE/fs.h \
                $(SYSTEM_DIR)/include/GUI/ogd.h $(SYSTEM_DIR)/include/GUI/surface.h \
                $(OCC_SOURCE)/include/stdint.h $(OCC_SOURCE)/include/stddef.h \
@@ -27,15 +28,15 @@ $(BUILD_DIR)/libc/%.o: $(LIBC_DIR)/src/%.c $(APP_HEADERS) $(OCC_DEP) Makefile
 	mkdir -p "$(@D)"
 	$(OCC) -c $(OCC_INCLUDES) -o "$@" "$<"
 
-$(BUILD_DIR)/apps/about.orb: PACKAGE_NAME := About ORBIT
-$(BUILD_DIR)/apps/files.orb: PACKAGE_NAME := Files
-$(BUILD_DIR)/apps/gui-demo.orb: PACKAGE_NAME := GUI Demo
-
-$(BUILD_DIR)/apps/%.orb: apps/%.c $(LIBC_OBJS) $(APP_HEADERS) $(OCC_DEP) Makefile
-	mkdir -p "$(@D)"
-	$(OCC) $(OCC_INCLUDES) \
-		--package-name "$(or $(PACKAGE_NAME),$*)" --package-author ORBIT --package-version 1.0 \
-		-o "$@" "$<" $(LIBC_OBJS)
+$(BUILD_DIR)/apps/%.orb: $(LIBC_OBJS) $(APP_HEADERS) $(OCC_DEP) Makefile FORCE
+	$(MAKE) -C "apps/$*" \
+		BUILD_DIR="$(abspath $(BUILD_DIR))/apps/$*" \
+		OUTPUT="$(abspath $@)" \
+		OCC="$(abspath $(OCC))" \
+		OCC_SOURCE="$(abspath $(OCC_SOURCE))" \
+		SYSTEM_DIR="$(abspath $(SYSTEM_DIR))" \
+		LIBC_DIR="$(abspath $(LIBC_DIR))" \
+		LIBC_OBJS="$(abspath $(LIBC_OBJS))"
 
 $(OUTPUT): $(PROGRAMS) FORCE
 	mkdir -p "$(@D)"

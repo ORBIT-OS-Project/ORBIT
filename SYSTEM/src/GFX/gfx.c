@@ -277,6 +277,27 @@ int gfx_text_width(const char *text)
     return width - trailing;
 }
 
+int gfx_text_width_n(const uint8_t *text, size_t size)
+{
+    int width = 0, trailing = 0;
+    size_t at = 0;
+    if (text == NULL)
+        return 0;
+    while (at < size) {
+        unsigned char ch = text[at++];
+        if (ch >= 0x80u) {
+            while (at < size && (text[at] & 0xc0u) == 0x80u)
+                ++at;
+            ch = '?';
+        }
+        unsigned char character = _font_character(ch);
+        width += gfx_font_advance[character - GFX_FONT_FIRST];
+        trailing = gfx_font_advance[character - GFX_FONT_FIRST]
+                   - gfx_font_right[character - GFX_FONT_FIRST];
+    }
+    return width - trailing;
+}
+
 static int _clip_coordinate(int64_t coordinate, int limit)
 {
     return coordinate < 0 ? 0 : coordinate > limit ? limit : (int) coordinate;

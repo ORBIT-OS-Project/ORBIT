@@ -47,6 +47,7 @@ void gfx_draw_text(gfx_framebuffer_t *fb, int x, int y, const char *text, gfx_co
 void gfx_set_clip(gfx_framebuffer_t *fb, int x, int y, int w, int h);
 void gfx_clear_clip(gfx_framebuffer_t *fb);
 int gfx_text_width(const char *text);
+int gfx_text_width_n(const uint8_t *text, size_t size);
 int gfx_glyph_advance(unsigned char character);
 int gfx_draw_glyph(gfx_framebuffer_t *fb, int x, int y, unsigned char character, gfx_color_t color);
 

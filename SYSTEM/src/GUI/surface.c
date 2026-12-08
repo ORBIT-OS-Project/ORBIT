@@ -539,6 +539,23 @@ static core_status_t _destroy_image(_surface_t *surface, const uint8_t *input, u
     return CORE_OK;
 }
 
+static core_status_t _text_width(
+    core_rsrc_job_t *job,
+    const uint8_t *input,
+    uint32_t input_size,
+    uint32_t max_bytes,
+    void **out_bytes,
+    uint32_t *out_size)
+{
+    if (input_size > OGD_MAX_STRING_BYTES || max_bytes < sizeof(uint32_t))
+        return CORE_ERROR_OUT_OF_RANGE;
+    if (input_size != 0 && (input == NULL || !ogd_valid_utf8(input, input_size)))
+        return CORE_ERROR_INVALID_ARGUMENT;
+    uint8_t width_bytes[4];
+    ogd_write_word(width_bytes, (uint32_t) gfx_text_width_n(input, input_size));
+    return core_rsrc_copy_out(job, width_bytes, sizeof(width_bytes), out_bytes, out_size);
+}
+
 static core_status_t _draw_step(
     const display_settings_t *display,
     _surface_t *surface,
@@ -853,7 +870,7 @@ static core_status_t _control(
                          ? GUI_SURFACE_RIGHT_EVENTS
                          : GUI_SURFACE_RIGHT_EDIT;
     core_status_t status;
-    if (op < GUI_SURFACE_OP_ATTACH || op > GUI_SURFACE_OP_DESTROY_IMAGE
+    if (op < GUI_SURFACE_OP_ATTACH || op > GUI_SURFACE_OP_TEXT_WIDTH
         || (surface == NULL) != (op == GUI_SURFACE_OP_CREATE))
         return CORE_ERROR_NOT_SUPPORTED;
     if ((core_rsrc_job_rights(job) & right) == 0)
@@ -879,6 +896,8 @@ static core_status_t _control(
             = _create_image(job, store, surface, input, input_size, max_bytes, out_bytes, out_size);
     else if (op == GUI_SURFACE_OP_DESTROY_IMAGE)
         status = _destroy_image(surface, input, input_size);
+    else if (op == GUI_SURFACE_OP_TEXT_WIDTH)
+        status = _text_width(job, input, input_size, max_bytes, out_bytes, out_size);
     else {
         uint32_t focus = _focus_id(surface->document);
         status = ogd_document_control(
