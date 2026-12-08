@@ -252,11 +252,24 @@ static uint32_t _viewport_size(uint32_t requested, uint32_t maximum)
 
 static uint32_t _creator_surface(_surface_store_t *store, vm_task_t *creator)
 {
-    for (_surface_t *surface = store->surfaces; surface != NULL; surface = surface->next)
-        if (!surface->destroyed
-            && (surface->creator == creator || *_find_holder(surface, creator) != NULL))
-            return surface->number;
-    return UINT32_MAX;
+    uint32_t held = UINT32_MAX, owned = UINT32_MAX, owned_focused = UINT32_MAX;
+    for (_surface_t *surface = store->surfaces; surface != NULL; surface = surface->next) {
+        if (surface->destroyed)
+            continue;
+        bool focused = (surface->info.flags & GUI_SURFACE_FOCUSED) != 0;
+        if (*_find_holder(surface, creator) != NULL) {
+            if (focused)
+                return surface->number;
+            if (held == UINT32_MAX)
+                held = surface->number;
+        } else if (surface->creator == creator && surface->holders == NULL) {
+            if (focused && owned_focused == UINT32_MAX)
+                owned_focused = surface->number;
+            else if (owned == UINT32_MAX)
+                owned = surface->number;
+        }
+    }
+    return held != UINT32_MAX ? held : owned_focused != UINT32_MAX ? owned_focused : owned;
 }
 
 static core_status_t _create(
