@@ -73,6 +73,11 @@ typedef struct _ogd_box
     gfx_rect_t area, inner, clip;
 } _ogd_box_t;
 
+typedef struct
+{
+    int offset, limit, page;
+} _ogd_scroll_t;
+
 typedef enum {
     OGD_POINTER_MOVE,
     OGD_POINTER_PRESS,
@@ -118,6 +123,7 @@ typedef struct
     _gui_tab_t tabs[WINDOW_MAX_TABS];
     int minimized, maximized;
     int tab_count, active_tab, menu_open, hovered_item, hovered_header;
+    int scrollbar_hover[2];
 } _gui_window_t;
 
 typedef enum {
@@ -125,6 +131,7 @@ typedef enum {
     GUI_DESKTOP_DRAG_WINDOW,
     GUI_DESKTOP_DRAG_TAB,
     GUI_DESKTOP_RESIZE_WINDOW,
+    GUI_DESKTOP_SCROLL_WINDOW
 } _gui_desktop_action_t;
 
 typedef enum {
@@ -156,6 +163,9 @@ typedef struct
     bool caps_lock, caps_held;
     _gui_desktop_action_t action;
     int drag_x, drag_y, drag_started, fusion_target;
+    uint32_t scroll_surface;
+    _ogd_axis_t scroll_axis;
+    int scroll_grab;
     uint8_t *cursor_under;
     size_t cursor_under_size;
     gfx_rect_t cursor_saved_rect;
@@ -329,7 +339,10 @@ bool gui_surface_create_native(
     vm_task_t *creator, const char *title, const char *text, uint32_t *number);
 bool gui_surface_snapshot(
     core_t *core, mem_arena_t *arena, uint64_t *revision, _gui_surface_view_t **views, size_t *count);
-bool gui_surface_draw(core_t *core, uint32_t number, gfx_framebuffer_t *fb, gfx_rect_t viewport);
+bool gui_surface_draw(
+    core_t *core, uint32_t number, gfx_framebuffer_t *fb, gfx_rect_t viewport, _ogd_scroll_t *scroll);
+_ogd_scroll_t gui_surface_scroll(
+    core_t *core, uint32_t number, gfx_rect_t viewport, _ogd_axis_t axis, int offset);
 void gui_surface_present(core_t *core, uint32_t number, gfx_rect_t viewport, uint32_t flags);
 void gui_surface_request_close(vm_task_t *compositor, uint32_t number, uint64_t now);
 uint64_t gui_surface_expire(core_t *core, uint64_t now);
