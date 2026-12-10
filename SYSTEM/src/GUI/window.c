@@ -1076,9 +1076,9 @@ bool gui_window_draw(_desktop_t *desktop)
     return true;
 }
 
-static int _move_axis(int position, int32_t delta, uint32_t extent)
+static int _move_axis(int position, int32_t delta, uint32_t scale, uint32_t extent)
 {
-    int64_t next = (int64_t) position + delta;
+    int64_t next = (int64_t) position + (int64_t) delta * scale;
     return next < 0 ? 0 : next >= extent ? (int) (extent - 1u) : (int) next;
 }
 
@@ -1261,8 +1261,8 @@ void gui_window_present(_desktop_t *desktop)
 void gui_window_input(_desktop_t *desktop, input_mouse_event_t input)
 {
     const display_settings_t *display = &desktop->screen.display;
-    desktop->pixel_x = _move_axis(desktop->pixel_x, input.dx, display->width);
-    desktop->pixel_y = _move_axis(desktop->pixel_y, input.dy, display->height);
+    desktop->pixel_x = _move_axis(desktop->pixel_x, input.dx, display->scale, display->width);
+    desktop->pixel_y = _move_axis(desktop->pixel_y, input.dy, display->scale, display->height);
     _window_pointer_move(
         desktop, desktop->pixel_x / (int) display->scale, desktop->pixel_y / (int) display->scale);
 
